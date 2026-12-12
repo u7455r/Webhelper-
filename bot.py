@@ -1,56 +1,72 @@
 import os
 import json
 import random
-from flask import Flask
 from threading import Thread
+from flask import Flask
 import telebot
 from telebot import types
 
 # ================= CONFIGURATION =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8963227766:AAG2P_175I75QUIb2ZngQ9RRz5ydYU557fQ")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "8298133943"))  # এখানে তোমার নিজের Telegram User ID বসাও
-DATA_FILE = "bot_store_data.json"
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8298133943"))
+DATA_FILE = "rafim_bot_data.json"
 
 DEFAULT_DATA = {
+    "site_url": "https://u7455r.github.io/Buy-anyone/",
     "nagad_number": "01726836941",
     "inside_charge": 60,
     "outside_charge": 120,
     "services": {
-        "bot": {"name": "Custom Telegram Bot", "price": 350},
-        "web": {"name": "Custom Website / Landing Page", "price": 500},
-        "app": {"name": "Android WebView App", "price": 400},
-        "host": {"name": "Bot Hosting & 24/7 Setup", "price": 200},
-        "edit": {"name": "Logo, Poster & Reel Edit", "price": 150},
+        "bot": {"name": "🤖 কাস্টম টেলিগ্রাম বট", "price": 350},
+        "web": {"name": "🌐 কাস্টম ওয়েবসাইট / ল্যান্ডিং পেজ", "price": 500},
+        "app": {"name": "📱 অ্যান্ড্রয়েড ওয়েবভিউ অ্যাপ", "price": 400},
+        "host": {"name": "☁️ ২৪/৭ বট হোস্টিং সেটআপ", "price": 200},
+        "edit": {"name": "🎨 পোস্টার, ব্যানার ও রিলস এডিট", "price": 150},
     },
+    "offers": [
+        {
+            "title": "🔥 কম্বো অফার: বট + হোস্টিং",
+            "details": "একসাথে কাস্টম বট ও ২৪/৭ হোস্টিং নিলে বিশেষ ডিসকাউন্ট ও দ্রুত ডেলিভারি সুবিধা!"
+        },
+        {
+            "title": "⚡ নতুন ক্লায়েন্ট স্পেশাল",
+            "details": "প্রথম অর্ডারে ফ্রি বেসিক সেটআপ গাইড ও প্রায়োরিটি সাপোর্ট।"
+        }
+    ]
 }
 
 def load_data():
-    if os.path.exists(DATA_FILE):
-        try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-                if "services" in loaded and loaded["services"]:
-                    return loaded
-        except Exception:
-            pass
-    return json.loads(json.dumps(DEFAULT_DATA))
+    if not os.path.exists(DATA_FILE):
+        save_data(DEFAULT_DATA)
+        return json.loads(json.dumps(DEFAULT_DATA))
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            for k, v in DEFAULT_DATA.items():
+                if k not in loaded:
+                    loaded[k] = v
+            return loaded
+    except Exception:
+        return json.loads(json.dumps(DEFAULT_DATA))
 
 def save_data(data):
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
-store_data = load_data()
+db = load_data()
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
-user_orders = {}
+# ইউজার স্টেট: {"mode": "order" | "chat", "step": ..., ...}
+user_states = {}
+# অ্যাডমিনের ইন্টারেক্টিভ স্টেট
 admin_states = {}
 
-# ================= KEEP-ALIVE SERVER =================
+# ================= KEEP-ALIVE WEB SERVER =================
 app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "Rafim Dev & Bot Hub Order, Chat & Admin Bot is Running!"
+    return "Rafim Ultimate Guard Bot is Live & Healthy!"
 
 def run_web():
     port = int(os.environ.get("PORT", 8080))
@@ -64,16 +80,20 @@ def main_menu_keyboard(user_id):
         types.KeyboardButton("💬 অ্যাডমিনের সাথে কথা বলুন"),
     )
     kb.add(
-        types.KeyboardButton("💳 পেমেন্ট নম্বর (নগদ)"),
-        types.KeyboardButton("ℹ️ ডেভেলপার তথ্য"),
+        types.KeyboardButton("🎁 অফারসমূহ"),
+        types.KeyboardButton("🌐 আমাদের সাইট"),
+    )
+    kb.add(
+        types.KeyboardButton("💳 নগদ পেমেন্ট নম্বর"),
+        types.KeyboardButton("👨‍💻 ডেভেলপার তথ্য"),
     )
     if user_id == ADMIN_ID:
         kb.add(types.KeyboardButton("⚙️ Admin Panel"))
     return kb
 
-def services_keyboard():
+def services_inline_keyboard():
     kb = types.InlineKeyboardMarkup(row_width=1)
-    for key, item in store_data["services"].items():
+    for key, item in db["services"].items():
         kb.add(
             types.InlineKeyboardButton(
                 text=f"{item['name']} — ৳{item['price']}",
@@ -82,29 +102,17 @@ def services_keyboard():
         )
     return kb
 
-def delivery_keyboard():
-    inside = store_data["inside_charge"]
-    outside = store_data["outside_charge"]
+def delivery_inline_keyboard():
     kb = types.InlineKeyboardMarkup(row_width=1)
     kb.add(
         types.InlineKeyboardButton(
-            text=f"ঢাকার ভিতরে (Inside Dhaka) — +৳{inside}",
+            text=f"🏙️ ঢাকার ভিতরে (Inside Dhaka) — +৳{db['inside_charge']}",
             callback_data="zone_inside",
         ),
         types.InlineKeyboardButton(
-            text=f"ঢাকার বাহিরে (Outside Dhaka) — +৳{outside}",
+            text=f"🇧🇩 ঢাকার বাহিরে (Outside Dhaka) — +৳{db['outside_charge']}",
             callback_data="zone_outside",
         ),
-    )
-    return kb
-
-def admin_panel_keyboard():
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    kb.add(
-        types.InlineKeyboardButton("💰 সার্ভিসের দাম কমানো/বাড়ানো", callback_data="adm_editprice"),
-        types.InlineKeyboardButton("➕ নতুন সার্ভিস অ্যাড করুন", callback_data="adm_addsrv"),
-        types.InlineKeyboardButton("🗑 সার্ভিস ডিলিট করুন", callback_data="adm_delsrv"),
-        types.InlineKeyboardButton("🚚 ডেলিভারি চার্জ ও নগদ নম্বর সেট করুন", callback_data="adm_charges"),
     )
     return kb
 
@@ -125,179 +133,182 @@ def admin_order_actions(target_user_id, order_code):
     )
     return kb
 
-def open_admin_panel(chat_id):
-    if chat_id != ADMIN_ID:
-        bot.send_message(chat_id, "⛔ এই প্যানেল শুধুমাত্র অ্যাডমিনের জন্য।")
-        return
-
-    srv_lines = "\n".join(
-        [f"• <code>{k}</code>: <b>{v['name']}</b> — ৳{v['price']}" for k, v in store_data["services"].items()]
+def admin_panel_keyboard():
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        types.InlineKeyboardButton("💰 সার্ভিসের দাম পরিবর্তন করুন", callback_data="adm_edit_price"),
+        types.InlineKeyboardButton("➕ নতুন সার্ভিস যোগ করুন", callback_data="adm_add_srv"),
+        types.InlineKeyboardButton("🎁 নতুন অফার যোগ করুন", callback_data="adm_add_offer"),
+        types.InlineKeyboardButton("🗑️ অফার ডিলিট করুন", callback_data="adm_del_offer"),
+        types.InlineKeyboardButton("🌐 ওয়েবসাইট লিংক পরিবর্তন করুন", callback_data="adm_set_site"),
+        types.InlineKeyboardButton("💳 নগদ নম্বর ও চার্জ আপডেট করুন", callback_data="adm_set_pay"),
     )
-    text = (
-        "⚙️ <b>ADMIN PANEL — MD Rafim Hossen</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"🟠 Nagad: <code>{store_data['nagad_number']}</code>\n"
-        f"📍 ঢাকার ভিতরে: <b>৳{store_data['inside_charge']}</b> | বাহিরে: <b>৳{store_data['outside_charge']}</b>\n\n"
-        f"<b>বর্তমান সার্ভিস লিস্ট:</b>\n{srv_lines}\n\n"
-        "নিচের বাটন থেকে যেকোনো অপশন সিলেক্ট করুন:"
-    )
-    bot.send_message(chat_id, text, reply_markup=admin_panel_keyboard())
+    return kb
 
-# ================= START & ADMIN COMMANDS =================
+# ================= START & MENU HANDLERS =================
 @bot.message_handler(commands=["start"])
 def handle_start(message):
     user_id = message.from_user.id
+    user_states.pop(user_id, None)
     args = message.text.split()
     payload = args[1] if len(args) > 1 else ""
 
-    welcome_text = (
-        "<b>স্বাগতম Rafim Dev & Bot Hub-এ!</b>\n"
-        "পরিচালনায়: <b>MD Rafim Hossen</b> (@rafimhossen)\n\n"
-        "নিচের বাটন থেকে সার্ভিস সিলেক্ট করে অর্ডার করতে পারেন অথবা সরাসরি কথা বলতে পারেন।"
+    text = (
+        "✨ <b>আসসালামু আলাইকুম! স্বাগতম Rafim Ultimate Guard-এ</b> ✨\n\n"
+        "পরিচালনায়: <b>MD Rafim Hossen</b> (@rafimhossen)\n"
+        "🌐 ওয়েবসাইট: <a href='" + db["site_url"] + "'>আমাদের ওয়েবসাইট ভিজিট করুন</a>\n\n"
+        "নিচের বাটনগুলো থেকে সহজেই সার্ভিস অর্ডার করতে পারেন, অফার দেখতে পারেন অথবা সরাসরি কথা বলতে পারেন। 😊"
     )
-    bot.send_message(user_id, welcome_text, reply_markup=main_menu_keyboard(user_id))
+    bot.send_message(user_id, text, reply_markup=main_menu_keyboard(user_id), disable_web_page_preview=True)
 
     if payload == "order":
-        start_order_flow(user_id)
+        start_order(user_id)
     elif payload == "chat":
-        enable_chat_mode(user_id)
-
-@bot.message_handler(commands=["admin"])
-def handle_admin_cmd(message):
-    open_admin_panel(message.from_user.id)
-
-@bot.message_handler(func=lambda m: m.text == "⚙️ Admin Panel")
-def handle_admin_btn(message):
-    open_admin_panel(message.from_user.id)
+        start_chat(user_id)
 
 @bot.message_handler(func=lambda m: m.text == "🛒 সার্ভিস ও অর্ডার করুন")
-def btn_order(message):
-    start_order_flow(message.from_user.id)
+def on_btn_order(message):
+    start_order(message.from_user.id)
 
 @bot.message_handler(func=lambda m: m.text == "💬 অ্যাডমিনের সাথে কথা বলুন")
-def btn_chat(message):
-    enable_chat_mode(message.from_user.id)
+def on_btn_chat(message):
+    start_chat(message.from_user.id)
 
-@bot.message_handler(func=lambda m: m.text == "💳 পেমেন্ট নম্বর (নগদ)")
-def btn_payment(message):
+@bot.message_handler(func=lambda m: m.text == "🎁 অফারসমূহ")
+def on_btn_offers(message):
+    offers = db.get("offers", [])
+    if not offers:
+        bot.send_message(message.from_user.id, "🎁 বর্তমানে কোনো বিশেষ অফার নেই। খুব শীঘ্রই নতুন অফার আসছে! ✨")
+        return
+
+    lines = ["🎁 <b>আমাদের চলমান বিশেষ অফারসমূহ</b> 🎁\n━━━━━━━━━━━━━━━━━━━━"]
+    for idx, off in enumerate(offers, start=1):
+        lines.append(f"<b>{idx}. {off['title']}</b>\n📌 {off['details']}\n")
+    lines.append("🛒 অফার নিতে নিচের <b>«সার্ভিস ও অর্ডার করুন»</b> বাটনে চাপ দিন!")
+    bot.send_message(message.from_user.id, "\n".join(lines))
+
+@bot.message_handler(func=lambda m: m.text == "🌐 আমাদের সাইট")
+def on_btn_site(message):
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("🌐 ওয়েবসাইট ওপেন করুন", url=db["site_url"]))
     bot.send_message(
         message.from_user.id,
-        f"🟠 <b>Nagad Personal (Only):</b> <code>{store_data['nagad_number']}</code>\n\n"
-        f"🚚 ডেলিভারি/সাপোর্ট চার্জ:\n"
-        f"• ঢাকার ভিতরে: <b>৳{store_data['inside_charge']}</b>\n"
-        f"• ঢাকার বাহিরে: <b>৳{store_data['outside_charge']}</b>",
+        f"🌐 <b>আমাদের অফিশিয়াল ওয়েবসাইট:</b>\n{db['site_url']}\n\n"
+        "সাইট থেকেও সার্ভিস ও তথ্য দেখতে পারবেন, অথবা সরাসরি বট থেকেই অর্ডার করতে পারেন! 🚀",
+        reply_markup=kb,
     )
 
-@bot.message_handler(func=lambda m: m.text == "ℹ️ ডেভেলপার তথ্য")
-def btn_info(message):
+@bot.message_handler(func=lambda m: m.text == "💳 নগদ পেমেন্ট নম্বর")
+def on_btn_payment(message):
     bot.send_message(
         message.from_user.id,
-        "👨‍💻 <b>Developer:</b> MD Rafim Hossen\n"
-        "📍 <b>Location:</b> কসবা, ব্রাহ্মণবাড়িয়া, বাংলাদেশ\n"
-        "✈️ <b>Telegram:</b> @rafimhossen",
+        f"💳 <b>পেমেন্ট ও চার্জ তথ্য</b> 💳\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🟠 <b>Nagad Personal (Only):</b> <code>{db['nagad_number']}</code>\n"
+        f"🏙️ <b>ঢাকার ভিতরে চার্জ:</b> ৳{db['inside_charge']}\n"
+        f"🇧🇩 <b>ঢাকার বাহিরে চার্জ:</b> ৳{db['outside_charge']}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"Send Money করার পর TrxID সংরক্ষণ করুন। ধন্যবাদ! 🙏",
     )
 
-# ================= ADMIN PANEL CALLBACKS =================
-@bot.callback_query_handler(func=lambda call: call.data.startswith("adm_"))
-def cb_admin_panel(call):
-    if call.from_user.id != ADMIN_ID:
-        bot.answer_callback_query(call.id, "শুধুমাত্র অ্যাডমিনের জন্য!")
+@bot.message_handler(func=lambda m: m.text == "👨‍💻 ডেভেলপার তথ্য")
+def on_btn_info(message):
+    bot.send_message(
+        message.from_user.id,
+        f"👨‍💻 <b>ডেভেলপার ও সাপোর্ট তথ্য</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 <b>নাম:</b> MD Rafim Hossen\n"
+        f"📍 <b>ঠিকানা:</b> কসবা, ব্রাহ্মণবাড়িয়া, বাংলাদেশ\n"
+        f"✈️ <b>টেলিগ্রাম:</b> @rafimhossen\n"
+        f"🌐 <b>ওয়েবসাইট:</b> {db['site_url']}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"যেকোনো প্রয়োজনে নির্দ্বিধায় মেসেজ করুন! 😊",
+        disable_web_page_preview=True,
+    )
+
+@bot.message_handler(func=lambda m: m.text == "⚙️ Admin Panel")
+def on_btn_admin(message):
+    if message.from_user.id != ADMIN_ID:
+        bot.send_message(message.from_user.id, "⛔ এই প্যানেলটি শুধুমাত্র অ্যাডমিনের জন্য।")
         return
+    admin_states.pop(ADMIN_ID, None)
+    bot.send_message(
+        ADMIN_ID,
+        f"⚙️ <b>Rafim Ultimate Guard — Admin Panel</b> ⚙️\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🌐 বর্তমান সাইট: <code>{db['site_url']}</code>\n"
+        f"🟠 বর্তমান নগদ: <code>{db['nagad_number']}</code>\n"
+        f"🏙️ ঢাকা ভিতরে: ৳{db['inside_charge']} | 🇧🇩 বাহিরে: ৳{db['outside_charge']}\n"
+        f"🎁 মোট অফার: {len(db['offers'])}টি\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"নিচের বাটন থেকে যেকোনো কিছু পরিবর্তন করুন:",
+        reply_markup=admin_panel_keyboard(),
+    )
 
-    action = call.data.replace("adm_", "")
-
-    if action == "editprice":
-        kb = types.InlineKeyboardMarkup(row_width=1)
-        for k, v in store_data["services"].items():
-            kb.add(types.InlineKeyboardButton(f"{v['name']} (৳{v['price']})", callback_data=f"setp_{k}"))
-        bot.send_message(call.message.chat.id, "<b>কোন সার্ভিসের দাম কমাতে বা বাড়াতে চান?</b>", reply_markup=kb)
-
-    elif action == "addsrv":
-        admin_states[ADMIN_ID] = {"step": "add_name"}
-        bot.send_message(call.message.chat.id, "<b>নতুন সার্ভিসের নাম লিখুন:</b>")
-
-    elif action == "delsrv":
-        kb = types.InlineKeyboardMarkup(row_width=1)
-        for k, v in store_data["services"].items():
-            kb.add(types.InlineKeyboardButton(f"❌ {v['name']} (৳{v['price']})", callback_data=f"delk_{k}"))
-        bot.send_message(call.message.chat.id, "<b>কোন সার্ভিসটি ডিলিট করতে চান?</b>", reply_markup=kb)
-
-    elif action == "charges":
-        admin_states[ADMIN_ID] = {"step": "set_inside"}
-        bot.send_message(call.message.chat.id, "<b>ঢাকার ভিতরের নতুন চার্জ লিখুন (সংখ্যায়, যেমন 60):</b>")
-
-    bot.answer_callback_query(call.id)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("setp_"))
-def cb_choose_price_key(call):
-    if call.from_user.id != ADMIN_ID:
-        return
-    key = call.data.replace("setp_", "")
-    if key in store_data["services"]:
-        admin_states[ADMIN_ID] = {"step": "new_price", "key": key}
-        srv = store_data["services"][key]
-        bot.send_message(call.message.chat.id, f"<b>{srv['name']}</b>-এর বর্তমান দাম <b>৳{srv['price']}</b>।\nনতুন দাম কত করতে চান তা লিখুন:")
-    bot.answer_callback_query(call.id)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("delk_"))
-def cb_delete_key(call):
-    if call.from_user.id != ADMIN_ID:
-        return
-    key = call.data.replace("delk_", "")
-    if len(store_data["services"]) <= 1:
-        bot.send_message(call.message.chat.id, "⚠️ কমপক্ষে ১টি সার্ভিস থাকতে হবে।")
-    elif key in store_data["services"]:
-        removed = store_data["services"].pop(key)
-        save_data(store_data)
-        bot.send_message(call.message.chat.id, f"🗑 ডিলিট করা হয়েছে: <b>{removed['name']}</b>")
-    bot.answer_callback_query(call.id)
-
-# ================= ORDER FLOW =================
-def start_order_flow(user_id):
-    user_orders[user_id] = {"step": "service"}
+# ================= ORDER & CHAT STARTERS =================
+def start_order(user_id):
+    user_states[user_id] = {"mode": "order", "step": "service"}
     bot.send_message(
         user_id,
-        "<b>১. কোন সার্ভিসটি অর্ডার করতে চান তা সিলেক্ট করুন:</b>",
-        reply_markup=services_keyboard(),
+        "🛒 <b>নতুন সার্ভিস অর্ডার শুরু হয়েছে!</b>\n\n"
+        "<b>১. কোন সার্ভিসটি নিতে চান তা নিচের বাটন থেকে সিলেক্ট করুন:</b> 👇",
+        reply_markup=services_inline_keyboard(),
     )
 
+def start_chat(user_id):
+    user_states[user_id] = {"mode": "chat"}
+    bot.send_message(
+        user_id,
+        "💬 <b>লাইভ চ্যাট চালু হয়েছে!</b> 😊\n\n"
+        "আপনি এখন যা লিখবেন তা সরাসরি <b>MD Rafim Hossen</b>-এর কাছে পৌঁছে যাবে এবং তিনি এখান থেকেই আপনাকে রিপ্লাই দেবেন।\n"
+        "<i>(অর্ডার করতে চাইলে «🛒 সার্ভিস ও অর্ডার করুন» বাটনে চাপ দিন।)</i>",
+        reply_markup=main_menu_keyboard(user_id),
+    )
+
+# ================= INLINE CALLBACKS (ORDER) =================
 @bot.callback_query_handler(func=lambda call: call.data.startswith("srv_"))
-def cb_select_service(call):
+def cb_service_selected(call):
     user_id = call.from_user.id
-    srv_key = call.data.replace("srv_", "")
-    if srv_key not in store_data["services"]:
+    key = call.data.replace("srv_", "", 1)
+    if key not in db["services"]:
+        bot.answer_callback_query(call.id, "সার্ভিসটি পাওয়া যায়নি!")
         return
 
-    srv = store_data["services"][srv_key]
-    user_orders[user_id] = {
+    srv = db["services"][key]
+    user_states[user_id] = {
+        "mode": "order",
         "step": "zone",
         "service_name": srv["name"],
         "service_price": int(srv["price"]),
     }
+
     bot.edit_message_text(
         chat_id=user_id,
         message_id=call.message.message_id,
         text=f"✅ সিলেক্টেড সার্ভিস: <b>{srv['name']}</b> (৳{srv['price']})\n\n"
-             f"<b>২. এবার ডেলিভারি/সাপোর্ট এরিয়া সিলেক্ট করুন:</b>",
-        reply_markup=delivery_keyboard(),
+             f"<b>২. এবার আপনার ডেলিভারি/সাপোর্ট এরিয়া সিলেক্ট করুন:</b> 📍",
+        reply_markup=delivery_inline_keyboard(),
     )
+    bot.answer_callback_query(call.id, "সার্ভিস সিলেক্ট হয়েছে!")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("zone_"))
-def cb_select_zone(call):
+def cb_zone_selected(call):
     user_id = call.from_user.id
-    if user_id not in user_orders:
+    state = user_states.get(user_id)
+    if not state or state.get("mode") != "order":
+        bot.answer_callback_query(call.id, "আবার অর্ডার শুরু করুন!")
         return
 
-    zone = call.data.replace("zone_", "")
+    zone = call.data.replace("zone_", "", 1)
     if zone == "inside":
-        charge = int(store_data["inside_charge"])
-        zone_label = f"ঢাকার ভিতরে (৳{charge})"
+        zone_label = f"ঢাকার ভিতরে (৳{db['inside_charge']})"
+        charge = int(db["inside_charge"])
     else:
-        charge = int(store_data["outside_charge"])
-        zone_label = f"ঢাকার বাহিরে (৳{charge})"
+        zone_label = f"ঢাকার বাহিরে (৳{db['outside_charge']})"
+        charge = int(db["outside_charge"])
 
-    total = user_orders[user_id]["service_price"] + charge
-    user_orders[user_id].update({
+    total = int(state["service_price"]) + charge
+    state.update({
         "step": "name",
         "zone_label": zone_label,
         "charge": charge,
@@ -309,28 +320,79 @@ def cb_select_zone(call):
         message_id=call.message.message_id,
         text=f"📍 এরিয়া: <b>{zone_label}</b>\n"
              f"💵 মোট বিল: <b>৳{total}</b>\n\n"
-             f"<b>৩. আপনার পূর্ণ নাম লিখুন:</b>",
+             f"<b>৩. অনুগ্রহ করে আপনার পূর্ণ নাম লিখুন:</b> ✍️",
     )
+    bot.answer_callback_query(call.id, "এরিয়া সিলেক্ট হয়েছে!")
 
-# ================= ADMIN REPLY & ORDER ACTIONS =================
-@bot.message_handler(commands=["reply"])
-def admin_reply_command(message):
-    if message.from_user.id != ADMIN_ID:
+# ================= ADMIN CALLBACKS =================
+@bot.callback_query_handler(func=lambda call: call.data.startswith("adm_"))
+def cb_admin_panel(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "শুধুমাত্র অ্যাডমিনের জন্য!")
         return
-    parts = message.text.split(maxsplit=2)
-    if len(parts) < 3:
-        bot.reply_to(message, "ব্যবহার: <code>/reply User_ID আপনার মেসেজ</code>")
-        return
-    try:
-        target_id = int(parts[1])
-        reply_text = parts[2]
-        bot.send_message(target_id, f"💬 <b>অ্যাডমিনের মেসেজ (MD Rafim Hossen):</b>\n\n{reply_text}")
-        bot.reply_to(message, f"✅ মেসেজ পাঠানো হয়েছে ইউজার <code>{target_id}</code>-এর কাছে।")
-    except Exception as e:
-        bot.reply_to(message, f"❌ পাঠানো যায়নি: {e}")
+
+    action = call.data.replace("adm_", "", 1)
+
+    if action == "edit_price":
+        srv_lines = "\n".join([f"• <code>{k}</code> — {v['name']}: <b>৳{v['price']}</b>" for k, v in db["services"].items()])
+        admin_states[ADMIN_ID] = "set_price"
+        bot.send_message(
+            ADMIN_ID,
+            f"💰 <b>সার্ভিসের দাম পরিবর্তন করুন</b>\n\nবর্তমান সার্ভিসসমূহ:\n{srv_lines}\n\n"
+            f"নতুন দাম দিতে লিখুন: <code>সার্ভিস_কোড নতুন_দাম</code>\nযেমন: <code>bot 400</code>",
+        )
+
+    elif action == "add_srv":
+        admin_states[ADMIN_ID] = "add_service"
+        bot.send_message(
+            ADMIN_ID,
+            "➕ <b>নতুন সার্ভিস যোগ করুন</b>\n\n"
+            "নিচের ফরম্যাটে লিখুন:\n<code>কোড|দাম|সার্ভিসের নাম</code>\n"
+            "যেমন: <code>vote|250|🗳️ ভোট মেকার বট</code>",
+        )
+
+    elif action == "add_offer":
+        admin_states[ADMIN_ID] = "add_offer"
+        bot.send_message(
+            ADMIN_ID,
+            "🎁 <b>নতুন অফার যোগ করুন</b>\n\n"
+            "নিচের ফরম্যাটে লিখুন:\n<code>অফারের শিরোনাম | অফারের বিস্তারিত</code>\n"
+            "যেমন: <code>🔥 ফ্ল্যাশ অফার | আজ সব বটে ১০% ছাড়!</code>",
+        )
+
+    elif action == "del_offer":
+        offers = db.get("offers", [])
+        if not offers:
+            bot.send_message(ADMIN_ID, "ℹ️ ডিলিট করার মতো কোনো অফার নেই।")
+        else:
+            lines = "\n".join([f"<b>{i+1}.</b> {o['title']}" for i, o in enumerate(offers)])
+            admin_states[ADMIN_ID] = "del_offer"
+            bot.send_message(
+                ADMIN_ID,
+                f"🗑️ <b>কোন অফারটি ডিলিট করতে চান তার নম্বর লিখুন:</b>\n\n{lines}\n\nযেমন: <code>1</code>",
+            )
+
+    elif action == "set_site":
+        admin_states[ADMIN_ID] = "set_site"
+        bot.send_message(
+            ADMIN_ID,
+            f"🌐 <b>নতুন ওয়েবসাইট লিংক দিন</b>\nবর্তমান লিংক: <code>{db['site_url']}</code>\n\n"
+            f"নতুন লিংকটি পেস্ট করুন (যেমন: <code>https://example.com</code>):",
+        )
+
+    elif action == "set_pay":
+        admin_states[ADMIN_ID] = "set_pay"
+        bot.send_message(
+            ADMIN_ID,
+            f"💳 <b>নগদ নম্বর ও ডেলিভারি চার্জ আপডেট করুন</b>\n\n"
+            f"ফরম্যাট: <code>নগদ_নম্বর ঢাকা_ভিতরে ঢাকা_বাহিরে</code>\n"
+            f"যেমন: <code>01726836941 60 120</code>",
+        )
+
+    bot.answer_callback_query(call.id)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("act_"))
-def cb_admin_actions(call):
+def cb_order_status(call):
     if call.from_user.id != ADMIN_ID:
         bot.answer_callback_query(call.id, "শুধুমাত্র অ্যাডমিনের জন্য!")
         return
@@ -338,128 +400,196 @@ def cb_admin_actions(call):
     parts = call.data.split("_")
     action = parts[1]
     target_user_id = int(parts[2])
+    order_code = parts[3] if len(parts) > 3 else ""
 
     if action == "confirm":
-        order_code = parts[3]
-        bot.send_message(target_user_id, f"✅ <b>আপনার অর্ডার (<code>{order_code}</code>) কনফার্ম করা হয়েছে!</b>\nকাজ শুরু হচ্ছে।")
-        bot.answer_callback_query(call.id, "অর্ডার কনফার্ম করা হয়েছে!")
+        bot.send_message(
+            target_user_id,
+            f"✅ <b>অর্ডার কনফার্মড!</b> 🎉\n\n"
+            f"🆔 Order ID: <code>{order_code}</code>\n"
+            f"আপনার অর্ডারটি কনফার্ম করা হয়েছে এবং কাজ শুরু হচ্ছে। ধন্যবাদ! 😊",
+        )
+        bot.answer_callback_query(call.id, "কনফার্ম মেসেজ পাঠানো হয়েছে!")
+
     elif action == "deliver":
-        order_code = parts[3]
-        bot.send_message(target_user_id, f"📦 <b>আপনার অর্ডার (<code>{order_code}</code>) সম্পন্ন/ডেলিভারি করা হয়েছে!</b>\nধন্যবাদ আমাদের সাথে থাকার জন্য।")
+        bot.send_message(
+            target_user_id,
+            f"📦 <b>অর্ডার সম্পন্ন হয়েছে!</b> ✨\n\n"
+            f"🆔 Order ID: <code>{order_code}</code>\n"
+            f"আপনার অর্ডারটি ডেলিভারি করা হয়েছে। আমাদের সাথে থাকার জন্য অসংখ্য ধন্যবাদ! 🙏",
+        )
         bot.answer_callback_query(call.id, "ডেলিভারি মেসেজ পাঠানো হয়েছে!")
+
     elif action == "replyhint":
-        bot.send_message(ADMIN_ID, f"✍️ এই ইউজারকে রিপ্লাই দিতে লিখুন:\n<code>/reply {target_user_id} আপনার মেসেজ</code>")
-        bot.answer_callback_query(call.id, "রিপ্লাই কমান্ড পাঠানো হয়েছে!")
+        bot.send_message(
+            ADMIN_ID,
+            f"💬 ইউজারকে রিপ্লাই দিতে লিখুন:\n<code>/reply {target_user_id} আপনার মেসেজ</code>",
+        )
+        bot.answer_callback_query(call.id)
 
-# ================= CHAT MODE & TEXT INPUTS =================
-def enable_chat_mode(user_id):
-    bot.send_message(
-        user_id,
-        "💬 <b>লাইভ চ্যাট চালু হয়েছে!</b>\n"
-        "আপনি যা লিখবেন তা সরাসরি অ্যাডমিনের কাছে যাবে এবং অ্যাডমিন এখান থেকেই আপনাকে রিপ্লাই দেবেন।",
-    )
+# ================= ADMIN COMMANDS =================
+@bot.message_handler(commands=["reply"])
+def cmd_reply(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = message.text.split(maxsplit=2)
+    if len(parts) < 3:
+        bot.reply_to(message, "ব্যবহার: <code>/reply User_ID আপনার মেসেজ</code>")
+        return
+    try:
+        uid = int(parts[1])
+        msg_txt = parts[2]
+        bot.send_message(uid, f"💬 <b>MD Rafim Hossen (অ্যাডমিন):</b>\n\n{msg_txt} 😊")
+        bot.reply_to(message, f"✅ ইউজার <code>{uid}</code>-এর কাছে রিপ্লাই পাঠানো হয়েছে!")
+    except Exception as e:
+        bot.reply_to(message, f"❌ সমস্যা হয়েছে: {e}")
 
+@bot.message_handler(commands=["broadcast"])
+def cmd_broadcast(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        bot.reply_to(message, "ব্যবহার: <code>/broadcast আপনার ঘোষণা</code>")
+        return
+    # সাম্প্রতিক পরিচিত ইউজারদের কাছে পাঠাবে
+    known_users = set(user_states.keys())
+    sent = 0
+    for uid in known_users:
+        if uid != ADMIN_ID:
+            try:
+                bot.send_message(uid, f"📢 <b>নতুন ঘোষণা:</b>\n\n{parts[1]}")
+                sent += 1
+            except Exception:
+                pass
+    bot.reply_to(message, f"📢 {sent} জন একটিভ ইউজারের কাছে মেসেজ পাঠানো হয়েছে।")
+
+# ================= TEXT & FLOW HANDLER =================
 @bot.message_handler(func=lambda m: True)
-def handle_all_text(message):
+def handle_text(message):
     user_id = message.from_user.id
     text = (message.text or "").strip()
 
-    # Admin স্টেট হ্যান্ডলিং (দাম বদলানো, নতুন সার্ভিস যুক্ত করা, চার্জ/নগদ সেট করা)
+    # ১. অ্যাডমিন কোনো ইনপুট স্টেটে থাকলে
     if user_id == ADMIN_ID and ADMIN_ID in admin_states:
-        st = admin_states[ADMIN_ID]
-        step = st.get("step")
-
-        if step == "new_price":
-            try:
-                val = int(text)
-                if val < 0:
-                    raise ValueError()
-                key = st["key"]
-                store_data["services"][key]["price"] = val
-                save_data(store_data)
-                del admin_states[ADMIN_ID]
-                bot.send_message(ADMIN_ID, f"✅ <b>{store_data['services'][key]['name']}</b>-এর নতুন দাম <b>৳{val}</b> সেভ হয়েছে!")
-                open_admin_panel(ADMIN_ID)
-            except Exception:
-                bot.send_message(ADMIN_ID, "❌ সঠিক সংখ্যা লিখুন (যেমন: 450)")
+        mode = admin_states.pop(ADMIN_ID)
+        if mode == "set_price":
+            parts = text.split()
+            if len(parts) == 2 and parts[0] in db["services"] and parts[1].isdigit():
+                db["services"][parts[0]]["price"] = int(parts[1])
+                save_data(db)
+                bot.send_message(ADMIN_ID, f"✅ <b>{db['services'][parts[0]]['name']}</b>-এর নতুন দাম <b>৳{parts[1]}</b> সেট করা হয়েছে!")
+            else:
+                bot.send_message(ADMIN_ID, "❌ সঠিক ফরম্যাট দিন, যেমন: <code>bot 400</code>")
             return
 
-        elif step == "add_name":
-            st["temp_name"] = text
-            st["step"] = "add_price"
-            bot.send_message(ADMIN_ID, "<b>নতুন সার্ভিসের দাম লিখুন (সংখ্যায়):</b>")
+        elif mode == "add_service":
+            parts = text.split("|", 2)
+            if len(parts) == 3 and parts[1].strip().isdigit():
+                key = parts[0].strip().lower().replace(" ", "_")
+                price = int(parts[1].strip())
+                name = parts[2].strip()
+                db["services"][key] = {"name": name, "price": price}
+                save_data(db)
+                bot.send_message(ADMIN_ID, f"✅ নতুন সার্ভিস যোগ হয়েছে: <b>{name}</b> — <b>৳{price}</b> (কোড: <code>{key}</code>)")
+            else:
+                bot.send_message(ADMIN_ID, "❌ সঠিক ফরম্যাট দিন: <code>কোড|দাম|সার্ভিসের নাম</code>")
             return
 
-        elif step == "add_price":
-            try:
-                price_val = int(text)
-                if price_val <= 0:
-                    raise ValueError()
-                base_slug = "".join(ch.lower() for ch in st["temp_name"] if ch.isalnum())[:8] or "srv"
-                new_key = f"{base_slug}_{random.randint(10, 99)}"
-                store_data["services"][new_key] = {"name": st["temp_name"], "price": price_val}
-                save_data(store_data)
-                del admin_states[ADMIN_ID]
-                bot.send_message(ADMIN_ID, f"✅ নতুন সার্ভিস যুক্ত হয়েছে: <b>{st['temp_name']}</b> — <b>৳{price_val}</b>")
-                open_admin_panel(ADMIN_ID)
-            except Exception:
-                bot.send_message(ADMIN_ID, "❌ সঠিক দাম লিখুন (যেমন: 300)")
+        elif mode == "add_offer":
+            if "|" in text:
+                title, details = [x.strip() for x in text.split("|", 1)]
+                if title and details:
+                    db["offers"].append({"title": title, "details": details})
+                    save_data(db)
+                    bot.send_message(ADMIN_ID, f"🎁 নতুন অফার যোগ হয়েছে: <b>{title}</b> ✅")
+                    return
+            bot.send_message(ADMIN_ID, "❌ সঠিক ফরম্যাট দিন: <code>শিরোনাম | বিস্তারিত</code>")
             return
 
-        elif step == "set_inside":
-            try:
-                st["inside"] = int(text)
-                st["step"] = "set_outside"
-                bot.send_message(ADMIN_ID, "<b>ঢাকার বাহিরের নতুন চার্জ লিখুন (যেমন 120):</b>")
-            except Exception:
-                bot.send_message(ADMIN_ID, "❌ সঠিক সংখ্যা লিখুন।")
+        elif mode == "del_offer":
+            if text.isdigit():
+                idx = int(text) - 1
+                if 0 <= idx < len(db["offers"]):
+                    removed = db["offers"].pop(idx)
+                    save_data(db)
+                    bot.send_message(ADMIN_ID, f"🗑️ অফার ডিলিট হয়েছে: <b>{removed['title']}</b>")
+                    return
+            bot.send_message(ADMIN_ID, "❌ সঠিক অফার নম্বর দিন।")
             return
 
-        elif step == "set_outside":
-            try:
-                st["outside"] = int(text)
-                st["step"] = "set_nagad"
-                bot.send_message(ADMIN_ID, "<b>নগদ নম্বর লিখুন (যেমন 01726836941):</b>")
-            except Exception:
-                bot.send_message(ADMIN_ID, "❌ সঠিক সংখ্যা লিখুন।")
+        elif mode == "set_site":
+            if text.startswith("http://") or text.startswith("https://"):
+                db["site_url"] = text
+                save_data(db)
+                bot.send_message(ADMIN_ID, f"🌐 ওয়েবসাইট লিংক আপডেট হয়েছে:\n<code>{text}</code> ✅")
+            else:
+                bot.send_message(ADMIN_ID, "❌ লিংকটি <code>https://</code> দিয়ে শুরু হতে হবে।")
             return
 
-        elif step == "set_nagad":
-            store_data["inside_charge"] = st["inside"]
-            store_data["outside_charge"] = st["outside"]
-            store_data["nagad_number"] = text
-            save_data(store_data)
-            del admin_states[ADMIN_ID]
-            bot.send_message(ADMIN_ID, "✅ ডেলিভারি চার্জ ও নগদ নম্বর আপডেট হয়েছে!")
-            open_admin_panel(ADMIN_ID)
+        elif mode == "set_pay":
+            parts = text.split()
+            if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                db["nagad_number"] = parts[0]
+                db["inside_charge"] = int(parts[1])
+                db["outside_charge"] = int(parts[2])
+                save_data(db)
+                bot.send_message(
+                    ADMIN_ID,
+                    f"💳 পেমেন্ট ও চার্জ আপডেট হয়েছে!\n"
+                    f"🟠 নগদ: <code>{parts[0]}</code>\n"
+                    f"🏙️ ঢাকা ভিতরে: ৳{parts[1]} | 🇧🇩 বাহিরে: ৳{parts[2]}",
+                )
+            else:
+                bot.send_message(ADMIN_ID, "❌ ফরম্যাট দিন: <code>নগদ_নম্বর ঢাকা_ভিতরে ঢাকা_বাহিরে</code>")
             return
 
-    # ইউজার অর্ডার ফ্লো
-    if user_id in user_orders:
-        state = user_orders[user_id]
+    # ২. ইউজার অর্ডার ফ্লোতে থাকলে
+    state = user_states.get(user_id)
+    if state and state.get("mode") == "order":
         step = state.get("step")
 
-        if step == "name":
+        if step == "service":
+            bot.send_message(user_id, "👆 অনুগ্রহ করে উপরের বাটন থেকে একটি সার্ভিস সিলেক্ট করুন। 😊", reply_markup=services_inline_keyboard())
+            return
+
+        elif step == "zone":
+            bot.send_message(user_id, "👆 অনুগ্রহ করে উপরের বাটন থেকে ডেলিভারি এরিয়া সিলেক্ট করুন। 📍", reply_markup=delivery_inline_keyboard())
+            return
+
+        elif step == "name":
+            if len(text) < 2:
+                bot.send_message(user_id, "✍️ অনুগ্রহ করে আপনার সঠিক পূর্ণ নাম লিখুন।")
+                return
             state["name"] = text
             state["step"] = "phone"
-            bot.send_message(user_id, "<b>৪. আপনার ১১ সংখ্যার মোবাইল নম্বর লিখুন:</b>")
+            bot.send_message(user_id, "📞 <b>৪. এবার আপনার ১১ সংখ্যার মোবাইল নম্বর লিখুন:</b>\n<i>(যেমন: 017XXXXXXXX)</i>")
             return
 
         elif step == "phone":
-            state["phone"] = text
+            digits_only = "".join(ch for ch in text if ch.isdigit())
+            if len(digits_only) != 11:
+                bot.send_message(user_id, "⚠️ অনুগ্রহ করে সঠিক ১১ সংখ্যার মোবাইল নম্বর লিখুন (যেমন: 01712345678)।")
+                return
+            state["phone"] = digits_only
             state["step"] = "address"
-            bot.send_message(user_id, "<b>৫. আপনার ঠিকানা বা প্রজেক্টের বিস্তারিত লিখুন:</b>")
+            bot.send_message(user_id, "🏠 <b>৫. আপনার সম্পূর্ণ ঠিকানা বা প্রজেক্টের বিস্তারিত লিখুন:</b> ✍️")
             return
 
         elif step == "address":
+            if len(text) < 3:
+                bot.send_message(user_id, "✍️ অনুগ্রহ করে বিস্তারিত ঠিকানা বা তথ্য লিখুন।")
+                return
             state["address"] = text
             state["step"] = "trx"
             bot.send_message(
                 user_id,
-                f"<b>৬. নগদ পেমেন্ট সম্পন্ন করুন:</b>\n"
-                f"🟠 Nagad Number: <code>{store_data['nagad_number']}</code>\n"
-                f"💵 মোট বিল: <b>৳{state['total']}</b>\n\n"
-                f"টাকা পাঠানোর পর <b>TrxID বা সেন্ডার নম্বর</b> লিখুন:",
+                f"💳 <b>৬. নগদ পেমেন্ট সম্পন্ন করুন</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"🟠 <b>Nagad Personal (Only):</b> <code>{db['nagad_number']}</code>\n"
+                f"💵 <b>সর্বমোট বিল:</b> <b>৳{state['total']}</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"টাকা পাঠানোর পর <b>TrxID</b> অথবা <b>যে নম্বর থেকে টাকা পাঠিয়েছেন</b> তা লিখে পাঠান: ✍️",
             )
             return
 
@@ -468,52 +598,68 @@ def handle_all_text(message):
             order_code = f"RFM{random.randint(100000, 999999)}"
             username = f"@{message.from_user.username}" if message.from_user.username else "নেই"
 
-            admin_msg = (
-                f"🔥 <b>নতুন অর্ডার এসেছে!</b>\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"🆔 Order: <code>{order_code}</code>\n"
-                f"👤 নাম: <b>{state['name']}</b>\n"
-                f"📞 ফোন: <code>{state['phone']}</code>\n"
-                f"✈️ Telegram: {username} (ID: <code>{user_id}</code>)\n"
-                f"📍 এরিয়া: <b>{state['zone_label']}</b>\n"
-                f"📝 ঠিকানা/বিবরণ: {state['address']}\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"🛠 সার্ভিস: <b>{state['service_name']}</b>\n"
-                f"💵 মোট বিল: <b>৳{state['total']}</b>\n"
-                f"🟠 Nagad TrxID: <code>{state['trx']}</code>"
+            admin_alert = (
+                f"🔥 <b>নতুন অর্ডার এসেছে!</b> 🔥\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"🆔 <b>Order ID:</b> <code>{order_code}</code>\n"
+                f"👤 <b>নাম:</b> {state['name']}\n"
+                f"📞 <b>ফোন:</b> <code>{state['phone']}</code>\n"
+                f"✈️ <b>Telegram:</b> {username} (ID: <code>{user_id}</code>)\n"
+                f"📍 <b>এরিয়া:</b> {state['zone_label']}\n"
+                f"🏠 <b>ঠিকানা/বিবরণ:</b> {state['address']}\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"🛠 <b>সার্ভিস:</b> {state['service_name']}\n"
+                f"💵 <b>মোট বিল:</b> <b>৳{state['total']}</b>\n"
+                f"🟠 <b>Nagad TrxID/Info:</b> <code>{state['trx']}</code>\n"
+                f"━━━━━━━━━━━━━━━━━━━━"
             )
 
-            bot.send_message(
-                ADMIN_ID,
-                admin_msg,
-                reply_markup=admin_order_actions(user_id, order_code),
-            )
+            try:
+                bot.send_message(
+                    ADMIN_ID,
+                    admin_alert,
+                    reply_markup=admin_order_actions(user_id, order_code),
+                )
+            except Exception as e:
+                print("Admin notify error:", e)
 
             bot.send_message(
                 user_id,
-                f"✅ <b>আপনার অর্ডারটি রিসিভ করা হয়েছে!</b>\n"
-                f"Order ID: <code>{order_code}</code>\n"
-                f"মোট বিল: <b>৳{state['total']}</b>\n\n"
-                f"কিছু জানতে চাইলে এখানেই মেসেজ লিখুন, অ্যাডমিন রিপ্লাই দেবেন।",
+                f"🎉 <b>অসংখ্য ধন্যবাদ! আপনার অর্ডারটি সফলভাবে রিসিভ করা হয়েছে!</b> ✅\n\n"
+                f"🆔 <b>Order ID:</b> <code>{order_code}</code>\n"
+                f"🛠 <b>সার্ভিস:</b> {state['service_name']}\n"
+                f"📍 <b>এরিয়া:</b> {state['zone_label']}\n"
+                f"💵 <b>মোট বিল:</b> <b>৳{state['total']}</b>\n\n"
+                f"অ্যাডমিন শীঘ্রই আপনার পেমেন্ট ও অর্ডার যাচাই করে আপডেট জানাবেন। কিছু বলার থাকলে এখানেই মেসেজ লিখুন! 😊",
                 reply_markup=main_menu_keyboard(user_id),
             )
-            del user_orders[user_id]
+            user_states[user_id] = {"mode": "chat"}
             return
 
-    # সাধারণ ইউজার থেকে অ্যাডমিনের কাছে লাইভ চ্যাট মেসেজ
+    # ৩. সাধারণ মেসেজ বা লাইভ চ্যাট (অ্যাডমিনের কাছে ফরওয়ার্ড হবে)
     if user_id != ADMIN_ID:
         username = f"@{message.from_user.username}" if message.from_user.username else "নেই"
-        bot.send_message(
-            ADMIN_ID,
-            f"📩 <b>নতুন ইউজার মেসেজ:</b>\n"
-            f"👤 নাম: {message.from_user.first_name} ({username})\n"
-            f"🆔 User ID: <code>{user_id}</code>\n"
-            f"💬 মেসেজ: {text}\n\n"
-            f"রিপ্লাই দিতে লিখুন:\n<code>/reply {user_id} আপনার উত্তর</code>",
-        )
-        bot.send_message(user_id, "✅ আপনার মেসেজটি অ্যাডমিনের কাছে পাঠানো হয়েছে।")
+        full_name = message.from_user.first_name or "ইউজার"
+        try:
+            bot.send_message(
+                ADMIN_ID,
+                f"📩 <b>নতুন মেসেজ এসেছে!</b> 💬\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"👤 <b>নাম:</b> {full_name} ({username})\n"
+                f"🆔 <b>User ID:</b> <code>{user_id}</code>\n"
+                f"💬 <b>মেসেজ:</b> {text}\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"রিপ্লাই দিতে লিখুন:\n<code>/reply {user_id} আপনার উত্তর</code>",
+            )
+            bot.send_message(
+                user_id,
+                "✅ আপনার মেসেজটি অ্যাডমিনের কাছে পৌঁছে গেছে! শীঘ্রই রিপ্লাই পাবেন। 😊",
+                reply_markup=main_menu_keyboard(user_id),
+            )
+        except Exception as e:
+            print("Forward error:", e)
 
 if __name__ == "__main__":
     Thread(target=run_web, daemon=True).start()
-    print("Bot is running...")
-    bot.infinity_polling(none_stop=True)
+    print("Rafim Ultimate Guard Bot is starting...")
+    bot.infinity_polling(none_stop=True, skip_pending=True)
