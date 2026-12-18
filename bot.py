@@ -30,7 +30,7 @@ from telegram.ext import (
 
 BOT_TOKEN = os.getenv("8963227766:AAG2P_175I75QUIb2ZngQ9RRz5ydYU557fQ", "").strip()
 ADMIN_IDS = {
-    int(v.strip()) for v in os.getenv("ADMIN_IDS", "").split(",")
+    int(v.strip()) for v in os.getenv("8298133943", "").split(",")
     if v.strip().isdigit()
 }
 BOT_NAME = os.getenv("BOT_NAME", "RAFIM FILE MANAGER PRO")
