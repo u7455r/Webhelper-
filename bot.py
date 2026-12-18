@@ -1,897 +1,296 @@
-import os
-import re
-import io
-import time
-import json
-import uuid
-import zipfile
-import sqlite3
-import asyncio
-import logging
-import threading
-from datetime import date, datetime
-from pathlib import Path as FilePath
-
-from flask import Flask, jsonify
-from telegram import (
-    Update, InlineKeyboardButton, InlineKeyboardMarkup,
-    KeyboardButton, ReplyKeyboardMarkup
-)
-from telegram.ext import (
-    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
-    ContextTypes, filters
-)
-
-# ==========================================================
-# RAFIM FILE MANAGER PRO
-# Safe TXT/ZIP text-file organizer and duplicate-line remover.
-# It does NOT validate cookies, sessions, tokens or accounts.
-# ==========================================================
+"""RAFIM BIN INFO & DEMO CREATOR PRO
+Safe demo utility: public BIN metadata lookup + fictional, non-payment demo IDs.
+It does NOT generate payment-card numbers or test live/dead cards.
+"""
+import logging, sqlite3, secrets, string, re
+from datetime import datetime, timedelta
+from functools import wraps
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (Application, CommandHandler, MessageHandler,
+    CallbackQueryHandler, ContextTypes, filters)
 
 # ===================== EDIT THESE SETTINGS =====================
 BOT_TOKEN = "8963227766:AAG2P_175I75QUIb2ZngQ9RRz5ydYU557fQ"
 ADMIN_IDS = {8298133943}  # Replace with your numeric Telegram user ID
-BOT_NAME = "RAFIM FILE MANAGER PRO"
-SUPPORT_USERNAME = "@rafimhossen"
+BOT_NAME = "RAFIM BIN INFO & DEMO CREATOR PRO"
 NAGAD_NUMBER = "01726836941"
-DB_FILE = "rafim_file_manager.db"
-PORT = 10000
-
-MAX_UPLOAD_MB = 15
-MAX_ZIP_FILES = 100
-MAX_OUTPUT_MB = 40
-SESSION_TIMEOUT = 900
-DEFAULT_PACKAGES = [(1000, 30), (5000, 100), (10000, 180)]
+SUPPORT_USERNAME = "rafimhossen"
+DB_FILE = "rafim_bin_demo.db"
+FREE_DAILY_LOOKUPS = 5
+FREE_DAILY_DEMOS = 10
+PREMIUM_DAYS_DEFAULT = 30
+# Public group/channel usernames, e.g. ["@mychannel"]. Empty = disabled.
+FORCE_JOIN = []
+# Add verified public BIN metadata here. Never guess issuer details.
+BIN_DATABASE = {
+    # "123456": {"network": "Visa", "issuer": "Example Bank", "country": "Example", "type": "Credit"},
+}
 # ================================================================
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("rafim-bin-demo")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-)
-log = logging.getLogger("rafim-file-manager")
+MENU = InlineKeyboardMarkup([
+    [InlineKeyboardButton("🔎 BIN INFO", callback_data="bininfo"), InlineKeyboardButton("💳 DEMO CREATOR", callback_data="demo")],
+    [InlineKeyboardButton("📊 My Usage", callback_data="usage"), InlineKeyboardButton("💎 Premium", callback_data="premium")],
+    [InlineKeyboardButton("🧾 Payment Status", callback_data="payments"), InlineKeyboardButton("ℹ️ Help", callback_data="help")],
+])
 
-web = Flask(__name__)
-START_TIME = time.time()
-BOT_APP = None
-SESSIONS = {}
-PENDING_TEXT = {}
-ADMIN_ACTIONS = {}
-
-# --------------------------- Database ---------------------------
-
-def connect_db():
-    con = sqlite3.connect(DB_FILE, timeout=30)
+def db():
+    con = sqlite3.connect(DB_FILE)
     con.row_factory = sqlite3.Row
     return con
 
 def init_db():
-    with connect_db() as con:
-        con.executescript("""
-        CREATE TABLE IF NOT EXISTS users(
-            user_id INTEGER PRIMARY KEY,
-            username TEXT DEFAULT '',
-            first_name TEXT DEFAULT '',
-            phone TEXT DEFAULT '',
-            plan TEXT DEFAULT 'Free',
-            quota INTEGER DEFAULT 0,
-            joined_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS usage(
-            user_id INTEGER NOT NULL,
-            day TEXT NOT NULL,
-            used INTEGER DEFAULT 0,
-            PRIMARY KEY(user_id, day)
-        );
-        CREATE TABLE IF NOT EXISTS packages(
-            package_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            quota INTEGER NOT NULL,
-            price INTEGER NOT NULL,
-            active INTEGER DEFAULT 1
-        );
-        CREATE TABLE IF NOT EXISTS payments(
-            payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            package_id INTEGER,
-            quota INTEGER NOT NULL,
-            amount INTEGER NOT NULL,
-            method TEXT DEFAULT 'Nagad',
-            txn_id TEXT NOT NULL,
-            status TEXT DEFAULT 'Pending',
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            reviewed_at TEXT DEFAULT '',
-            reviewed_by INTEGER DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS history(
-            history_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            input_files INTEGER,
-            total_lines INTEGER,
-            unique_lines INTEGER,
-            duplicates INTEGER,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS settings(
-            key TEXT PRIMARY KEY,
-            value TEXT DEFAULT ''
-        );
-        """)
-        con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('force_channel','')")
-        con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('force_link','')")
-        con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('maintenance','0')")
-        count = con.execute("SELECT COUNT(*) AS n FROM packages").fetchone()["n"]
-        if count == 0:
-            con.executemany(
-                "INSERT INTO packages(quota,price) VALUES(?,?)",
-                DEFAULT_PACKAGES
-            )
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS users(uid INTEGER PRIMARY KEY, name TEXT, joined TEXT, premium_until TEXT, blocked INTEGER DEFAULT 0)")
+        c.execute("CREATE TABLE IF NOT EXISTS usage(uid INTEGER, day TEXT, lookups INTEGER DEFAULT 0, demos INTEGER DEFAULT 0, PRIMARY KEY(uid,day))")
+        c.execute("CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, amount TEXT, trx TEXT UNIQUE, status TEXT DEFAULT 'PENDING', created TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS redeems(code TEXT PRIMARY KEY, days INTEGER, used_by INTEGER, used_at TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, action TEXT, detail TEXT, created TEXT)")
 
-def setting(key):
-    with connect_db() as con:
-        row = con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-        return row["value"] if row else ""
+def is_admin(uid): return uid in ADMIN_IDS
 
-def set_setting(key, value):
-    with connect_db() as con:
-        con.execute(
-            "INSERT INTO settings(key,value) VALUES(?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, str(value))
-        )
+def premium(uid):
+    with db() as c:
+        r=c.execute("SELECT premium_until FROM users WHERE uid=?",(uid,)).fetchone()
+    if not r or not r[0]: return False
+    try: return datetime.fromisoformat(r[0]) > datetime.utcnow()
+    except Exception: return False
 
-def is_admin(uid):
-    return uid in ADMIN_IDS
-
-def user_row(uid):
-    with connect_db() as con:
-        return con.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
-
-def register_user(user):
-    with connect_db() as con:
-        old = con.execute("SELECT user_id FROM users WHERE user_id=?", (user.id,)).fetchone()
-        con.execute("""
-            INSERT INTO users(user_id,username,first_name)
-            VALUES(?,?,?)
-            ON CONFLICT(user_id) DO UPDATE SET
-            username=excluded.username, first_name=excluded.first_name
-        """, (user.id, user.username or "", user.first_name or ""))
-        return old is None
-
-def update_phone(uid, phone):
-    with connect_db() as con:
-        con.execute("UPDATE users SET phone=? WHERE user_id=?", (phone, uid))
-
-def daily_used(uid):
-    with connect_db() as con:
-        row = con.execute(
-            "SELECT used FROM usage WHERE user_id=? AND day=?",
-            (uid, date.today().isoformat())
-        ).fetchone()
-        return int(row["used"]) if row else 0
-
-def add_daily_used(uid, amount):
-    with connect_db() as con:
-        con.execute("""
-            INSERT INTO usage(user_id,day,used) VALUES(?,?,?)
-            ON CONFLICT(user_id,day) DO UPDATE SET used=used+excluded.used
-        """, (uid, date.today().isoformat(), amount))
-
-def packages():
-    with connect_db() as con:
-        return con.execute(
-            "SELECT * FROM packages WHERE active=1 ORDER BY quota"
-        ).fetchall()
-
-def get_package(pid):
-    with connect_db() as con:
-        return con.execute(
-            "SELECT * FROM packages WHERE package_id=? AND active=1", (pid,)
-        ).fetchone()
-
-# --------------------------- Keyboards ---------------------------
-
-def home_keyboard(uid):
-    rows = [
-        [InlineKeyboardButton("📤 Upload TXT / ZIP", callback_data="upload")],
-        [InlineKeyboardButton("📦 My Limits", callback_data="limits"),
-         InlineKeyboardButton("💳 Buy Limit", callback_data="buy")],
-        [InlineKeyboardButton("📂 History", callback_data="history"),
-         InlineKeyboardButton("👤 Profile", callback_data="profile")],
-        [InlineKeyboardButton("📞 Share Contact (Optional)", callback_data="sharephone")],
-        [InlineKeyboardButton("ℹ️ Help", callback_data="help")]
-    ]
-    if is_admin(uid):
-        rows.append([InlineKeyboardButton("🛠 Admin Panel", callback_data="admin")])
-    return InlineKeyboardMarkup(rows)
-
-def admin_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💳 Pending Payments", callback_data="apending")],
-        [InlineKeyboardButton("📊 Statistics", callback_data="astats")],
-        [InlineKeyboardButton("📢 Broadcast", callback_data="abroadcast")],
-        [InlineKeyboardButton("📣 Set Force-Join Channel", callback_data="aforce")],
-        [InlineKeyboardButton("🔗 Set Join Link", callback_data="aforcelink")],
-        [InlineKeyboardButton("📦 Manage Packages", callback_data="apackages")],
-        [InlineKeyboardButton("🔧 Maintenance Toggle", callback_data="amaint")],
-        [InlineKeyboardButton("🏠 Main Menu", callback_data="home")]
-    ])
-
-def payment_review_keyboard(payment_id):
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ Approve", callback_data=f"payok:{payment_id}"),
-        InlineKeyboardButton("❌ Reject", callback_data=f"payno:{payment_id}")
-    ]])
-
-def user_home_text(user):
-    row = user_row(user.id)
-    used = daily_used(user.id)
-    quota = int(row["quota"]) if row else 0
-    phone = row["phone"] if row else ""
-    return (
-        f"🏠 {BOT_NAME}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"👤 Name: {user.first_name or 'Unknown'}\n"
-        f"🔗 Username: @{user.username or 'Not set'}\n"
-        f"🆔 Telegram ID: {user.id}\n"
-        f"📱 Phone: {phone or 'Not shared'}\n"
-        f"💎 Plan: {row['plan'] if row else 'Free'}\n"
-        f"📦 Remaining limit: {max(0, quota)} lines\n"
-        f"📅 Used today: {used} lines\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"💬 Support: @{SUPPORT_USERNAME}"
-    )
-
-async def safe_edit(query, text, reply_markup=None):
-    try:
-        await query.edit_message_text(text, reply_markup=reply_markup)
-    except Exception:
-        await query.message.reply_text(text, reply_markup=reply_markup)
-
-async def check_force_join(context, uid):
-    channel = setting("force_channel").strip()
-    if not channel:
-        return True
-    try:
-        member = await context.bot.get_chat_member(chat_id=channel, user_id=uid)
-        return member.status in ("member", "administrator", "creator")
-    except Exception as exc:
-        log.warning("Force join check failed: %s", exc)
-        return False
-
-async def join_gate(update, context):
-    uid = update.effective_user.id
-    if is_admin(uid):
-        return True
-    channel = setting("force_channel").strip()
-    if not channel:
-        return True
-    if await check_force_join(context, uid):
-        return True
-    link = setting("force_link").strip() or "https://t.me/"
-    markup = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 Join Channel", url=link)],
-        [InlineKeyboardButton("✅ I Joined — Check Again", callback_data="checkjoin")]
-    ])
-    msg = "🔒 বট ব্যবহার করতে আগে আমাদের নির্ধারিত চ্যানেলে Join করুন।"
-    if update.callback_query:
-        await safe_edit(update.callback_query, msg, markup)
-    elif update.message:
-        await update.message.reply_text(msg, reply_markup=markup)
-    return False
-
-# --------------------------- File processing ---------------------------
-
-def safe_filename(name):
-    name = FilePath(name).name
-    name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
-    return (name[:80] or "document.txt")
-
-def decode_text(raw):
-    for encoding in ("utf-8-sig", "utf-8", "cp1252"):
-        try:
-            return raw.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    raise ValueError("Text encoding বুঝতে পারিনি। UTF-8 TXT দিন।")
-
-def extract_txt_files(filename, raw):
-    ext = FilePath(filename).suffix.lower()
-    if ext == ".txt":
-        return [(safe_filename(filename), raw)]
-    if ext != ".zip":
-        raise ValueError("শুধু TXT ও ZIP ফাইল দেওয়া যাবে। RAR সমর্থিত নয়।")
-    try:
-        archive = zipfile.ZipFile(io.BytesIO(raw))
-    except zipfile.BadZipFile:
-        raise ValueError("ZIP ফাইলটি সঠিক নয়।")
-    result = []
-    infos = [i for i in archive.infolist() if not i.is_dir()]
-    if len(infos) > MAX_ZIP_FILES:
-        raise ValueError(f"ZIP-এ সর্বোচ্চ {MAX_ZIP_FILES}টি ফাইল রাখা যাবে।")
-    expanded = 0
-    for info in infos:
-        # Only plain text documents are accepted; credential-like export names rejected.
-        base = FilePath(info.filename).name.lower()
-        if base.startswith(("cookie", "session", "auth", "token", "credential")):
-            raise ValueError("Credential/session export নামে ফাইল গ্রহণ করা হয় না।")
-        if FilePath(info.filename).suffix.lower() != ".txt":
-            continue
-        expanded += info.file_size
-        if expanded > MAX_UPLOAD_MB * 1024 * 1024:
-            raise ValueError("ZIP extract করলে ফাইলের আকার সীমা ছাড়াবে।")
-        result.append((safe_filename(info.filename), archive.read(info)))
-    if not result:
-        raise ValueError("ZIP-এর মধ্যে কোনো TXT ফাইল পাওয়া যায়নি।")
-    return result
-
-def process_texts(files):
-    seen = set()
-    unique = []
-    total = 0
-    for filename, raw in files:
-        text = decode_text(raw)
-        for line in text.splitlines():
-            clean = line.strip()
-            if not clean:
-                continue
-            total += 1
-            # Do not process common browser cookie/session dump structures.
-            if re.search(r"(?i)\b(sessionid|session_token|auth_token|access_token|refresh_token)\b\s*[:=]", clean):
-                raise ValueError("ফাইলে সম্ভাব্য login/session token পাওয়া গেছে; নিরাপত্তার জন্য processing বন্ধ।")
-            if clean.startswith("# Netscape HTTP Cookie File"):
-                raise ValueError("Browser cookie export ফাইল গ্রহণ করা হয় না।")
-            key = clean.casefold()
-            if key not in seen:
-                seen.add(key)
-                unique.append(clean)
-    return total, unique, total - len(unique)
-
-async def download_telegram_file(context, file_id):
-    tg_file = await context.bot.get_file(file_id)
-    buf = io.BytesIO()
-    await tg_file.download_to_memory(out=buf)
-    return buf.getvalue()
-
-async def progress_message(message, total_steps, current, status="Processing"):
-    percent = int((current / max(total_steps, 1)) * 100)
-    filled = min(20, percent // 5)
-    bar = "■" * filled + "░" * (20 - filled)
-    text = (
-        f"⚙️ {status}\n\n"
-        f"[{bar}] {percent}%\n"
-        f"📄 Files: {current}/{total_steps}"
-    )
-    try:
-        await message.edit_text(text)
-    except Exception:
-        pass
-
-# --------------------------- User commands ---------------------------
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    is_new = register_user(user)
-    if is_new:
-        for admin_id in ADMIN_IDS:
+def ensure_user(u):
+    with db() as c:
+        old=c.execute("SELECT uid FROM users WHERE uid=?",(u.id,)).fetchone()
+        c.execute("INSERT OR IGNORE INTO users(uid,name,joined) VALUES(?,?,?)",(u.id,(u.full_name or "User")[:100],datetime.utcnow().isoformat()))
+    if not old:
+        for aid in ADMIN_IDS:
             try:
-                await context.bot.send_message(
-                    admin_id,
-                    "🆕 New user started the bot\n"
-                    f"👤 Name: {user.first_name or 'Unknown'}\n"
-                    f"🔗 Username: @{user.username or 'Not set'}\n"
-                    f"🆔 ID: {user.id}\n"
-                    "📱 Phone: Not shared (user may optionally share it)\n"
-                    f"🕒 Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-                )
-            except Exception:
-                log.exception("Could not notify admin %s", admin_id)
-    if not await join_gate(update, context):
-        return
-    await update.message.reply_text(
-        user_home_text(user), reply_markup=home_keyboard(user.id)
-    )
+                import asyncio
+                # Notification is sent from handlers where bot context exists.
+            except Exception: pass
 
-async def share_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    contact = update.message.contact
-    user = update.effective_user
-    if contact.user_id != user.id:
-        await update.message.reply_text("নিজের Telegram contact share করুন।")
-        return
-    register_user(user)
-    update_phone(user.id, contact.phone_number)
-    await update.message.reply_text(
-        "✅ Contact সংরক্ষণ হয়েছে। এটি ঐচ্ছিক ছিল।",
-        reply_markup=home_keyboard(user.id)
-    )
-    for admin_id in ADMIN_IDS:
+def today_usage(uid):
+    day=datetime.utcnow().strftime('%Y-%m-%d')
+    with db() as c:
+        c.execute("INSERT OR IGNORE INTO usage(uid,day) VALUES(?,?)",(uid,day))
+        r=c.execute("SELECT lookups,demos FROM usage WHERE uid=? AND day=?",(uid,day)).fetchone()
+    return r[0],r[1]
+
+def bump(uid, field):
+    day=datetime.utcnow().strftime('%Y-%m-%d')
+    if field not in ('lookups','demos'): return
+    with db() as c:
+        c.execute("INSERT OR IGNORE INTO usage(uid,day) VALUES(?,?)",(uid,day))
+        c.execute(f"UPDATE usage SET {field}={field}+1 WHERE uid=? AND day=?",(uid,day))
+
+def log_action(uid, action, detail):
+    with db() as c: c.execute("INSERT INTO history(uid,action,detail,created) VALUES(?,?,?,?)",(uid,action,detail,datetime.utcnow().isoformat()))
+
+async def joined_ok(update, context):
+    if not FORCE_JOIN: return True
+    uid=update.effective_user.id
+    for ch in FORCE_JOIN:
         try:
-            await context.bot.send_message(
-                admin_id,
-                f"📱 User shared contact voluntarily\nID: {user.id}\n"
-                f"Name: {user.first_name}\nPhone: {contact.phone_number}"
-            )
-        except Exception:
-            pass
-
-async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await join_gate(update, context):
-        return
-    user = update.effective_user
-    if setting("maintenance") == "1" and not is_admin(user.id):
-        await update.message.reply_text("🛠 Bot maintenance চলছে। পরে চেষ্টা করুন।")
-        return
-    row = user_row(user.id)
-    remaining = int(row["quota"]) if row else 0
-    if not is_admin(user.id) and remaining <= 0:
-        await update.message.reply_text(
-            "⛔ আপনার processing limit শেষ। নতুন limit কিনতে Buy Limit ব্যবহার করুন।",
-            reply_markup=home_keyboard(user.id)
-        )
-        return
-    doc = update.message.document
-    filename = safe_filename(doc.file_name or "document.txt")
-    if FilePath(filename).suffix.lower() not in (".txt", ".zip"):
-        await update.message.reply_text("শুধু .txt অথবা .zip ফাইল দিন।")
-        return
-    if doc.file_size and doc.file_size > MAX_UPLOAD_MB * 1024 * 1024:
-        await update.message.reply_text(f"সর্বোচ্চ ফাইল সাইজ {MAX_UPLOAD_MB} MB।")
-        return
-    status = await update.message.reply_text("⏳ ফাইল গ্রহণ করা হচ্ছে...")
-    try:
-        raw = await download_telegram_file(context, doc.file_id)
-        extracted = extract_txt_files(filename, raw)
-        total, unique, duplicates = process_texts(extracted)
-        if not is_admin(user.id) and len(unique) > remaining:
-            await status.edit_text(
-                f"⛔ এই ফাইলে {len(unique)}টি unique line আছে, "
-                f"কিন্তু আপনার limit বাকি {remaining}।\n"
-                "ছোট ফাইল দিন অথবা Buy Limit থেকে limit নিন।"
-            )
-            return
-        if len(unique) == 0:
-            await status.edit_text("⚠️ ফাইলে কোনো ব্যবহারযোগ্য text line পাওয়া যায়নি।")
-            return
-        add_daily_used(user.id, len(unique))
-        if not is_admin(user.id):
-            with connect_db() as con:
-                con.execute("UPDATE users SET quota=MAX(0,quota-?) WHERE user_id=?",
-                            (len(unique), user.id))
-        output = ("\n".join(unique) + "\n").encode("utf-8")
-        if len(output) > MAX_OUTPUT_MB * 1024 * 1024:
-            raise ValueError("Output ফাইল সর্বোচ্চ অনুমোদিত সাইজ ছাড়িয়েছে।")
-        out = io.BytesIO()
-        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("rafim_unique_lines.txt", output)
-        out.seek(0)
-        with connect_db() as con:
-            con.execute("""
-                INSERT INTO history(user_id,input_files,total_lines,unique_lines,duplicates)
-                VALUES(?,?,?,?,?)
-            """, (user.id, len(extracted), total, len(unique), duplicates))
-        await status.edit_text(
-            "✅ Processing completed!\n\n"
-            f"📁 Input TXT files: {len(extracted)}\n"
-            f"📝 Total lines: {total}\n"
-            f"✅ Unique lines: {len(unique)}\n"
-            f"♻️ Duplicate lines removed: {duplicates}\n"
-            f"📦 Output size: {len(output)} bytes"
-        )
-        await context.bot.send_document(
-            chat_id=update.effective_chat.id,
-            document=out,
-            filename=f"rafim_result_{user.id}.zip",
-            caption="📦 Your processed TXT file is ready."
-        )
-    except Exception as exc:
-        log.exception("File processing error")
-        await status.edit_text(f"❌ Processing বন্ধ হয়েছে:\n{str(exc)[:700]}")
-
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    text = (update.message.text or "").strip()
-    pending = PENDING_TEXT.get(user.id)
-    if pending == "txn":
-        if len(text) < 5 or len(text) > 80 or not re.fullmatch(r"[A-Za-z0-9_-]+", text):
-            await update.message.reply_text("সঠিক Transaction ID দিন (৫–৮০ অক্ষর)।")
-            return
-        PENDING_TEXT.pop(user.id, None)
-        package_id = context.user_data.pop("selected_package", None)
-        package = get_package(package_id) if package_id else None
-        if not package:
-            await update.message.reply_text("Package পাওয়া যায়নি। আবার Buy Limit চাপুন।")
-            return
-        with connect_db() as con:
-            existing = con.execute(
-                "SELECT payment_id FROM payments WHERE txn_id=? AND status!='Rejected'",
-                (text,)
-            ).fetchone()
-            if existing:
-                await update.message.reply_text("এই Transaction ID আগে জমা হয়েছে।")
-                return
-            cur = con.execute("""
-                INSERT INTO payments(user_id,package_id,quota,amount,txn_id)
-                VALUES(?,?,?,?,?)
-            """, (user.id, package_id, package["quota"], package["price"], text))
-            payment_id = cur.lastrowid
-        await update.message.reply_text(
-            f"🕒 Payment request জমা হয়েছে!\nRequest ID: #{payment_id}\n"
-            "Admin যাচাই করে Approve বা Reject করবেন।"
-        )
-        for admin_id in ADMIN_IDS:
-            try:
-                await context.bot.send_message(
-                    admin_id,
-                    "💳 New Nagad payment request\n"
-                    f"Request: #{payment_id}\nUser: {user.full_name}\n"
-                    f"Username: @{user.username or 'None'}\nUser ID: {user.id}\n"
-                    f"Package: {package['quota']} lines\n"
-                    f"Amount: ৳{package['price']}\n"
-                    f"Transaction ID: {text}",
-                    reply_markup=payment_review_keyboard(payment_id)
-                )
-            except Exception:
-                log.exception("Payment notify failed")
-        return
-
-    if pending == "force_channel":
-        if not text.startswith("@") and not text.startswith("-100"):
-            await update.message.reply_text("Channel username (@channel) অথবা numeric channel ID দিন।")
-            return
-        set_setting("force_channel", text)
-        PENDING_TEXT.pop(user.id, None)
-        await update.message.reply_text(
-            f"✅ Force-join channel সেট হয়েছে: {text}\n"
-            "এখন /setjoinlink দিয়ে join link সেট করুন।"
-        )
-        return
-
-    if pending == "force_link":
-        if not text.startswith("https://t.me/"):
-            await update.message.reply_text("সঠিক public/private Telegram invite link দিন।")
-            return
-        set_setting("force_link", text)
-        PENDING_TEXT.pop(user.id, None)
-        await update.message.reply_text("✅ Force-join link আপডেট হয়েছে।")
-        return
-
-    if pending == "broadcast":
-        PENDING_TEXT.pop(user.id, None)
-        with connect_db() as con:
-            ids = [r["user_id"] for r in con.execute("SELECT user_id FROM users")]
-        sent = 0
-        failed = 0
-        status = await update.message.reply_text(f"📢 Broadcast শুরু: {len(ids)} users")
-        for uid in ids:
-            try:
-                await context.bot.send_message(uid, text)
-                sent += 1
-            except Exception:
-                failed += 1
-            await asyncio.sleep(0.04)
-        await status.edit_text(f"✅ Broadcast complete\nSent: {sent}\nFailed: {failed}")
-        return
-
-    await update.message.reply_text(
-        "Menu থেকে একটি অপশন বেছে নিন অথবা TXT/ZIP ফাইল পাঠান।",
-        reply_markup=home_keyboard(user.id)
-    )
-
-# --------------------------- Buy limit ---------------------------
-
-async def show_packages(query):
-    rows = packages()
-    if not rows:
-        await safe_edit(query, "এখন কোনো package চালু নেই। Admin-এর সঙ্গে যোগাযোগ করুন।")
-        return
-    buttons = [
-        [InlineKeyboardButton(
-            f"📦 {r['quota']} lines — ৳{r['price']}",
-            callback_data=f"pkg:{r['package_id']}"
-        )] for r in rows
-    ]
-    buttons.append([InlineKeyboardButton("🏠 Main Menu", callback_data="home")])
-    await safe_edit(
-        query,
-        "💳 LIMIT PURCHASE\n\n"
-        f"পেমেন্ট: Nagad — {NAGAD_NUMBER}\n"
-        "Package বেছে নিন। টাকা পাঠানোর আগে অভিভাবকের অনুমতি নিন।",
-        InlineKeyboardMarkup(buttons)
-    )
-
-# --------------------------- Admin actions ---------------------------
-
-async def show_pending(query):
-    with connect_db() as con:
-        rows = con.execute(
-            "SELECT * FROM payments WHERE status='Pending' ORDER BY payment_id DESC LIMIT 20"
-        ).fetchall()
-    if not rows:
-        await safe_edit(query, "✅ কোনো Pending payment নেই।", admin_keyboard())
-        return
-    for r in rows:
-        try:
-            await query.message.reply_text(
-                f"💳 Request #{r['payment_id']}\nUser ID: {r['user_id']}\n"
-                f"Quota: {r['quota']}\nAmount: ৳{r['amount']}\n"
-                f"Txn ID: {r['txn_id']}",
-                reply_markup=payment_review_keyboard(r["payment_id"])
-            )
-        except Exception:
-            pass
-    await safe_edit(query, "উপরের প্রতিটি request Approve বা Reject করুন।", admin_keyboard())
-
-async def review_payment(query, context, payment_id, approve):
-    with connect_db() as con:
-        p = con.execute("SELECT * FROM payments WHERE payment_id=?", (payment_id,)).fetchone()
-        if not p:
-            await query.answer("Payment not found", show_alert=True)
-            return
-        if p["status"] != "Pending":
-            await query.answer(f"Already {p['status']}", show_alert=True)
-            return
-        new_status = "Approved" if approve else "Rejected"
-        con.execute("""
-            UPDATE payments SET status=?, reviewed_at=?, reviewed_by=?
-            WHERE payment_id=?
-        """, (new_status, datetime.utcnow().isoformat(), query.from_user.id, payment_id))
-        if approve:
-            con.execute(
-                "UPDATE users SET quota=quota+?, plan='Paid' WHERE user_id=?",
-                (p["quota"], p["user_id"])
-            )
-    try:
-        await context.bot.send_message(
-            p["user_id"],
-            ("✅ আপনার payment APPROVED হয়েছে!\n" if approve else
-             "❌ আপনার payment REJECTED হয়েছে। Admin-এর সঙ্গে যোগাযোগ করুন।")
-            + (f"📦 Added limit: {p['quota']} lines" if approve else "")
-        )
-    except Exception:
-        pass
-    await safe_edit(query, f"Request #{payment_id}: {new_status}")
-    await query.answer(new_status)
-
-async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    uid = q.from_user.id
-    data = q.data
-
-    if data == "checkjoin":
-        if await check_force_join(context, uid):
-            await safe_edit(q, user_home_text(q.from_user), home_keyboard(uid))
-        else:
-            await q.answer("আগে Channel Join করুন।", show_alert=True)
-        return
-
-    if not await join_gate(update, context):
-        return
-
-    if data == "home":
-        await safe_edit(q, user_home_text(q.from_user), home_keyboard(uid))
-    elif data == "upload":
-        await safe_edit(q, "📤 একটি .txt অথবা .zip ফাইল পাঠান।\n"
-                            "শুধু সাধারণ text file organize ও duplicate remove করা হয়।")
-    elif data == "limits":
-        row = user_row(uid)
-        quota = int(row["quota"]) if row else 0
-        await safe_edit(q, f"📦 Remaining limit: {quota} lines\n"
-                            f"📅 Used today: {daily_used(uid)} lines",
-                        InlineKeyboardMarkup([[InlineKeyboardButton("💳 Buy Limit", callback_data="buy")],
-                                              [InlineKeyboardButton("🏠 Home", callback_data="home")]]))
-    elif data == "buy":
-        await show_packages(q)
-    elif data.startswith("pkg:"):
-        package_id = int(data.split(":", 1)[1])
-        package = get_package(package_id)
-        if not package:
-            await safe_edit(q, "Package unavailable.")
-            return
-        context.user_data["selected_package"] = package_id
-        PENDING_TEXT[uid] = "txn"
-        await safe_edit(
-            q,
-            f"💳 Nagad Payment\n\n"
-            f"Number: {NAGAD_NUMBER}\n"
-            f"Amount: ৳{package['price']}\n"
-            f"Limit: {package['quota']} lines\n\n"
-            "পেমেন্ট সম্পন্ন হলে Transaction ID এখানে পাঠান। "
-            "Admin যাচাই করে Approve/Reject করবেন।"
-        )
-    elif data == "profile":
-        await safe_edit(q, user_home_text(q.from_user), home_keyboard(uid))
-    elif data == "history":
-        with connect_db() as con:
-            rows = con.execute(
-                "SELECT * FROM history WHERE user_id=? ORDER BY history_id DESC LIMIT 10",
-                (uid,)
-            ).fetchall()
-        if not rows:
-            msg = "📂 এখনো কোনো processing history নেই।"
-        else:
-            msg = "📂 LAST 10 HISTORY\n\n" + "\n".join(
-                f"#{r['history_id']} | Files {r['input_files']} | "
-                f"Lines {r['total_lines']} | Unique {r['unique_lines']} | "
-                f"Duplicate {r['duplicates']}"
-                for r in rows
-            )
-        await safe_edit(q, msg, home_keyboard(uid))
-    elif data == "status":
-        await safe_edit(q, f"🟢 Bot online\nUptime: {int(time.time()-START_TIME)} seconds")
-    elif data == "settings":
-        await safe_edit(q, "⚙️ Settings\nFile type: TXT / ZIP\nDuplicate removal: ON\nCookie/session validation: OFF")
-    elif data == "help":
-        await safe_edit(q,
-            "ℹ️ HELP\n\n1. Upload TXT or ZIP.\n"
-            "2. Bot extracts TXT files.\n3. Duplicate text lines are removed.\n"
-            "4. A ZIP result is returned.\n\n"
-            "This bot does not test logins, cookies, tokens or accounts."
-        )
-    elif data == "sharephone":
-        kb = ReplyKeyboardMarkup(
-            [[KeyboardButton("📱 Share my phone number", request_contact=True)]],
-            resize_keyboard=True, one_time_keyboard=True
-        )
-        await q.message.reply_text(
-            "Phone number optional. নিজের নম্বর শেয়ার করতে নিচের বাটন চাপুন।",
-            reply_markup=kb
-        )
-    elif data == "admin":
-        if not is_admin(uid):
-            await q.answer("Admin only", show_alert=True)
-            return
-        await safe_edit(q, "🛠 ADMIN PANEL", admin_keyboard())
-    elif data.startswith("payok:") or data.startswith("payno:"):
-        if not is_admin(uid):
-            await q.answer("Admin only", show_alert=True)
-            return
-        approve = data.startswith("payok:")
-        payment_id = int(data.split(":", 1)[1])
-        await review_payment(q, context, payment_id, approve)
-    elif data == "apending":
-        if is_admin(uid):
-            await show_pending(q)
-    elif data == "astats":
-        if not is_admin(uid):
-            return
-        with connect_db() as con:
-            users = con.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
-            pending = con.execute("SELECT COUNT(*) n FROM payments WHERE status='Pending'").fetchone()["n"]
-            approved = con.execute("SELECT COUNT(*) n FROM payments WHERE status='Approved'").fetchone()["n"]
-            total_quota = con.execute("SELECT COALESCE(SUM(quota),0) n FROM users").fetchone()["n"]
-        await safe_edit(q, f"📊 Statistics\nUsers: {users}\nPending payments: {pending}\n"
-                            f"Approved payments: {approved}\nRemaining user quota total: {total_quota}",
-                        admin_keyboard())
-    elif data == "abroadcast":
-        if is_admin(uid):
-            PENDING_TEXT[uid] = "broadcast"
-            await safe_edit(q, "📢 Broadcast text পাঠান।")
-    elif data == "aforce":
-        if is_admin(uid):
-            PENDING_TEXT[uid] = "force_channel"
-            await safe_edit(q, "Force-join channel username দিন, যেমন @yourchannel\n"
-                                "Bot-কে channel admin করতে হবে।")
-    elif data == "apackages":
-        if is_admin(uid):
-            rows = packages()
-            msg = "📦 ACTIVE PACKAGES\n" + "\n".join(
-                f"ID {r['package_id']}: {r['quota']} lines — ৳{r['price']}"
-                for r in rows
-            )
-            msg += "\n\nPackage edit: /setpackage QUOTA PRICE\nExample: /setpackage 2000 60"
-            await safe_edit(q, msg, admin_keyboard())
-    elif data == "amaint":
-        if is_admin(uid):
-            new_value = "0" if setting("maintenance") == "1" else "1"
-            set_setting("maintenance", new_value)
-            await safe_edit(q, f"Maintenance: {'ON' if new_value == '1' else 'OFF'}",
-                            admin_keyboard())
-
-# --------------------------- Admin commands ---------------------------
-
-async def admin_only(update):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Admin only.")
-        return False
+            m=await context.bot.get_chat_member(ch,uid)
+            if m.status not in ('member','administrator','creator'): return False
+        except Exception: return False
     return True
 
-async def setpackage_cmd(update, context):
-    if not await admin_only(update):
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    u=update.effective_user; ensure_user(u)
+    for aid in ADMIN_IDS:
+        try: await context.bot.send_message(aid, f"🆕 New user: {u.full_name}\nID: {u.id}\nUsername: @{u.username}" if u.username else f"🆕 New user: {u.full_name}\nID: {u.id}")
+        except Exception: pass
+    if not await joined_ok(update,context):
+        links='\n'.join(FORCE_JOIN)
+        await update.message.reply_text("আগে নির্ধারিত চ্যানেলে Join করুন:\n"+links+"\nতারপর /start দিন.")
         return
-    if len(context.args) != 2 or not all(x.isdigit() for x in context.args):
-        await update.message.reply_text("ব্যবহার: /setpackage QUOTA PRICE\nExample: /setpackage 2000 60")
-        return
-    quota, price = map(int, context.args)
-    if quota < 1 or price < 1:
-        await update.message.reply_text("Quota ও price 1-এর বেশি হতে হবে।")
-        return
-    with connect_db() as con:
-        con.execute("INSERT INTO packages(quota,price,active) VALUES(?,?,1)", (quota, price))
-    await update.message.reply_text(f"✅ Package added: {quota} lines — ৳{price}")
+    await update.message.reply_text(f"🔥 Welcome to {BOT_NAME}\n\nশুধু public BIN metadata lookup এবং fictional demo ID তৈরি করা হয়। বাস্তব payment card generate বা live-check করা হয় না।",reply_markup=MENU)
 
-async def setjoinlink_cmd(update, context):
-    if not await admin_only(update):
-        return
-    if not context.args or not context.args[0].startswith("https://t.me/"):
-        await update.message.reply_text("ব্যবহার: /setjoinlink https://t.me/yourchannel")
-        return
-    set_setting("force_link", context.args[0])
-    await update.message.reply_text("✅ Join link updated.")
+async def help_cmd(update,context):
+    await update.message.reply_text("ব্যবহার:\n• BIN Info চাপুন, ৬ সংখ্যার BIN পাঠান।\n• Demo Creator চাপুন, BIN ও পরিমাণ দিন (যেমন: 6 digit BIN, 5)।\n• Demo ID বাস্তব কার্ড নয় এবং পেমেন্টে ব্যবহারযোগ্য নয়।\n• Premium নিতে /buy ব্যবহার করুন।")
 
-async def setchannel_cmd(update, context):
-    if not await admin_only(update):
-        return
-    if not context.args:
-        await update.message.reply_text("ব্যবহার: /setchannel @yourchannel")
-        return
-    channel = context.args[0]
-    set_setting("force_channel", channel)
-    await update.message.reply_text(
-        f"✅ Force-join channel set: {channel}\n"
-        "Ensure bot is admin in that channel. Then set link with /setjoinlink."
-    )
+async def bininfo(update, context, value=None):
+    uid=update.effective_user.id
+    if not await joined_ok(update,context):
+        await update.effective_message.reply_text("আগে Force Join সম্পন্ন করুন, তারপর /start দিন."); return
+    val=value or (context.args[0] if context.args else "")
+    if not re.fullmatch(r"\d{6}",val):
+        context.user_data['mode']='bin'; await update.effective_message.reply_text("৬ সংখ্যার BIN পাঠান। উদাহরণ: 123456"); return
+    l,d=today_usage(uid)
+    if not premium(uid) and not is_admin(uid) and l>=FREE_DAILY_LOOKUPS:
+        await update.effective_message.reply_text("আজকের Free BIN Lookup limit শেষ। Premium নিতে /buy দিন."); return
+    data=BIN_DATABASE.get(val)
+    bump(uid,'lookups'); log_action(uid,'BIN_LOOKUP',val)
+    if data:
+        msg=(f"🔎 BIN INFORMATION\nBIN: `{val}`\nNetwork: {data.get('network','Unknown')}\nIssuer: {data.get('issuer','Unknown')}\nCountry: {data.get('country','Unknown')}\nType: {data.get('type','Unknown')}\n\nSource: Local configured database")
+    else:
+        msg=(f"🔎 BIN INFORMATION\nBIN: `{val}`\n\nStatus: UNKNOWN\nএই BIN-এর verified metadata local database-এ নেই। Admin BIN_DATABASE-এ নির্ভরযোগ্য public metadata যোগ করলে ফল দেখাবে।")
+    await update.effective_message.reply_text(msg,parse_mode='Markdown')
 
-async def admin_cmd(update, context):
-    if not await admin_only(update):
-        return
-    await update.message.reply_text("🛠 ADMIN PANEL", reply_markup=admin_keyboard())
+async def demo(update, context, bin_value=None, amount=None):
+    uid=update.effective_user.id
+    if not await joined_ok(update,context):
+        await update.effective_message.reply_text("আগে Force Join সম্পন্ন করুন."); return
+    if bin_value is None and context.args:
+        bin_value = context.args[0]
+        amount = context.args[1] if len(context.args) > 1 else None
+    if bin_value is None:
+        context.user_data['mode']='demo'; await update.effective_message.reply_text("৬ সংখ্যার BIN এবং quantity দিন। উদাহরণ: 123456 5\nসর্বোচ্চ ২০টি fictional demo ID."); return
+    if not re.fullmatch(r"\d{6}",bin_value or ''):
+        await update.effective_message.reply_text("সঠিক ৬ সংখ্যার BIN দিন।"); return
+    try: n=int(amount)
+    except Exception: n=0
+    if not 1<=n<=20:
+        await update.effective_message.reply_text("Quantity 1 থেকে 20-এর মধ্যে দিন।"); return
+    l,d=today_usage(uid)
+    if not premium(uid) and not is_admin(uid) and d+n>FREE_DAILY_DEMOS:
+        await update.effective_message.reply_text(f"আজকের Free demo limit: {FREE_DAILY_DEMOS}. Premium নিতে /buy দিন."); return
+    out=[f"DEMO-{bin_value}-{''.join(secrets.choice(string.ascii_uppercase+string.digits) for _ in range(8))}" for _ in range(n)]
+    bump(uid,'demos'); log_action(uid,'DEMO_CREATE',f"{bin_value}:{n}")
+    await update.effective_message.reply_text("💳 FICTIONAL DEMO IDS\n\n"+'\n'.join(out)+"\n\n⚠️ এগুলো কেবল demo reference ID; card number নয়, payment-এ ব্যবহারযোগ্য নয়।",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📋 Copy text",callback_data="copyhint")]]))
 
-async def cancel_cmd(update, context):
-    PENDING_TEXT.pop(update.effective_user.id, None)
-    context.user_data.pop("selected_package", None)
-    await update.message.reply_text("Cancelled.", reply_markup=home_keyboard(update.effective_user.id))
+async def text_handler(update, context):
+    mode=context.user_data.get('mode')
+    if mode=='bin':
+        context.user_data.pop('mode',None); await bininfo(update,context,update.message.text.strip()); return
+    if mode=='demo':
+        context.user_data.pop('mode',None); p=update.message.text.strip().split()
+        await demo(update,context,p[0] if p else '',p[1] if len(p)>1 else ''); return
+    await update.message.reply_text("Menu থেকে একটি option নির্বাচন করুন।",reply_markup=MENU)
 
-# --------------------------- Health server ---------------------------
+async def buy(update,context):
+    await update.effective_message.reply_text(f"💎 PREMIUM\nNagad: {NAGAD_NUMBER}\nPayment করার পর /pay AMOUNT TRANSACTION_ID দিন।\nAdmin approval না হওয়া পর্যন্ত Premium চালু হবে না।")
 
-@web.get("/")
-def index():
-    return jsonify({
-        "status": "online",
-        "bot": BOT_NAME,
-        "service": "Telegram file manager",
-        "uptime_seconds": int(time.time() - START_TIME)
-    })
-
-@web.get("/health")
-def health():
-    return jsonify({"ok": True, "status": "healthy"})
-
-def run_web():
-    web.run(host="0.0.0.0", port=PORT, threaded=True, use_reloader=False)
-
-async def run_bot():
-    global BOT_APP
-    BOT_APP = Application.builder().token(BOT_TOKEN).build()
-    BOT_APP.add_handler(CommandHandler("start", start))
-    BOT_APP.add_handler(CommandHandler("admin", admin_cmd))
-    BOT_APP.add_handler(CommandHandler("setpackage", setpackage_cmd))
-    BOT_APP.add_handler(CommandHandler("setchannel", setchannel_cmd))
-    BOT_APP.add_handler(CommandHandler("setjoinlink", setjoinlink_cmd))
-    BOT_APP.add_handler(CommandHandler("cancel", cancel_cmd))
-    BOT_APP.add_handler(CallbackQueryHandler(callback_handler))
-    BOT_APP.add_handler(MessageHandler(filters.CONTACT, share_contact))
-    BOT_APP.add_handler(MessageHandler(filters.Document.ALL, handle_document))
-    BOT_APP.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-
-    await BOT_APP.initialize()
-    await BOT_APP.start()
-    await BOT_APP.updater.start_polling(drop_pending_updates=True)
-    log.info("%s started", BOT_NAME)
+async def pay(update,context):
+    if len(context.args)<2:
+        await update.message.reply_text("Format: /pay 100 TRXID"); return
+    amount,trx=context.args[0],context.args[1].strip().upper()
+    if not amount.isdigit() or len(trx)<5 or len(trx)>40:
+        await update.message.reply_text("Amount বা Transaction ID সঠিক নয়।"); return
     try:
-        while True:
-            await asyncio.sleep(3600)
-    finally:
-        await BOT_APP.updater.stop()
-        await BOT_APP.stop()
-        await BOT_APP.shutdown()
+        with db() as c: c.execute("INSERT INTO payments(uid,amount,trx,created) VALUES(?,?,?,?)",(update.effective_user.id,amount,trx,datetime.utcnow().isoformat()))
+    except sqlite3.IntegrityError:
+        await update.message.reply_text("এই Transaction ID আগে জমা হয়েছে।"); return
+    await update.message.reply_text("✅ Payment request জমা হয়েছে। Admin review করবেন।")
+    for aid in ADMIN_IDS:
+        kb=InlineKeyboardMarkup([[InlineKeyboardButton("Approve",callback_data=f"payok:{trx}"),InlineKeyboardButton("Reject",callback_data=f"payno:{trx}")]])
+        try: await context.bot.send_message(aid,f"💰 Payment Request\nUser: {update.effective_user.id}\nAmount: {amount}\nTRX: {trx}",reply_markup=kb)
+        except Exception: pass
 
-def main():
-    if not BOT_TOKEN or BOT_TOKEN == "PASTE_YOUR_TELEGRAM_BOT_TOKEN_HERE":
-        raise SystemExit("ERROR: Open bot.py and paste your BotFather token into BOT_TOKEN.")
-    if not ADMIN_IDS or 123456789 in ADMIN_IDS:
-        raise SystemExit("ERROR: Replace 123456789 in ADMIN_IDS with your own numeric Telegram user ID.")
+async def redeem(update,context):
+    if not context.args:
+        await update.message.reply_text("ব্যবহার: /redeem CODE"); return
+    code=context.args[0].upper()
+    with db() as c:
+        r=c.execute("SELECT days,used_by FROM redeems WHERE code=?",(code,)).fetchone()
+        if not r or r['used_by'] is not None:
+            await update.message.reply_text("Code invalid অথবা already used."); return
+        days=int(r['days']); now=datetime.utcnow()
+        old=c.execute("SELECT premium_until FROM users WHERE uid=?",(update.effective_user.id,)).fetchone()[0]
+        try:
+            base=datetime.fromisoformat(old) if old and datetime.fromisoformat(old)>now else now
+        except Exception: base=now
+        until=(base+timedelta(days=days)).isoformat()
+        c.execute("UPDATE users SET premium_until=? WHERE uid=?",(until,update.effective_user.id))
+        c.execute("UPDATE redeems SET used_by=?,used_at=? WHERE code=?",(update.effective_user.id,now.isoformat(),code))
+    await update.message.reply_text(f"🎉 Premium activated for {days} days.")
+
+async def admin_cmd(update,context):
+    if not is_admin(update.effective_user.id): return
+    await update.message.reply_text("👑 ADMIN PANEL\n/addbin 123456 Visa ExampleBank Bangladesh Credit\n/addredeem CODE DAYS\n/setjoin @channel\n/clearjoin\n/stats\n/broadcast message")
+
+async def addbin(update,context):
+    if not is_admin(update.effective_user.id): return
+    if len(context.args)<5 or not re.fullmatch(r'\d{6}',context.args[0]):
+        await update.message.reply_text("/addbin 123456 Visa ExampleBank Bangladesh Credit"); return
+    b,net,issuer,country,typ=context.args[:5]
+    BIN_DATABASE[b]={"network":net,"issuer":issuer,"country":country,"type":typ}
+    await update.message.reply_text(f"✅ BIN {b} added to runtime database. Add it to BIN_DATABASE in code to persist after restart.")
+
+async def addredeem(update,context):
+    if not is_admin(update.effective_user.id): return
+    if len(context.args)!=2 or not context.args[1].isdigit():
+        await update.message.reply_text("/addredeem CODE DAYS"); return
+    with db() as c: c.execute("INSERT OR REPLACE INTO redeems(code,days,used_by,used_at) VALUES(?,?,NULL,NULL)",(context.args[0].upper(),int(context.args[1])))
+    await update.message.reply_text("✅ Redeem code created.")
+
+async def stats(update,context):
+    if not is_admin(update.effective_user.id): return
+    with db() as c:
+        users=c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        pays=c.execute("SELECT COUNT(*) FROM payments WHERE status='PENDING'").fetchone()[0]
+        demos=c.execute("SELECT COALESCE(SUM(demos),0) FROM usage").fetchone()[0]
+    await update.message.reply_text(f"📊 Stats\nUsers: {users}\nPending payments: {pays}\nDemo IDs generated: {demos}")
+
+async def broadcast(update,context):
+    if not is_admin(update.effective_user.id): return
+    msg=' '.join(context.args)
+    if not msg: await update.message.reply_text("/broadcast Your message"); return
+    with db() as c: ids=[r[0] for r in c.execute("SELECT uid FROM users WHERE blocked=0")]
+    ok=0
+    for uid in ids:
+        try: await context.bot.send_message(uid,msg); ok+=1
+        except Exception: pass
+    await update.message.reply_text(f"Broadcast completed: {ok}/{len(ids)}")
+
+async def setjoin(update,context):
+    if not is_admin(update.effective_user.id): return
+    if not context.args: await update.message.reply_text("/setjoin @channel"); return
+    FORCE_JOIN.clear(); FORCE_JOIN.extend(context.args)
+    await update.message.reply_text("Force Join set for this runtime. For persistence, edit FORCE_JOIN in code.")
+
+async def clearjoin(update,context):
+    if not is_admin(update.effective_user.id): return
+    FORCE_JOIN.clear(); await update.message.reply_text("Force Join disabled.")
+
+async def callbacks(update,context):
+    q=update.callback_query; await q.answer()
+    key=q.data
+    if key=='bininfo': context.user_data['mode']='bin'; await q.message.reply_text("৬ সংখ্যার BIN পাঠান:")
+    elif key=='demo': context.user_data['mode']='demo'; await q.message.reply_text("BIN ও quantity দিন, যেমন: 123456 5")
+    elif key=='usage':
+        l,d=today_usage(q.from_user.id); await q.message.reply_text(f"আজকের ব্যবহার\nBIN lookups: {l}\nDemo IDs: {d}\nPremium: {'ACTIVE' if premium(q.from_user.id) else 'FREE'}")
+    elif key=='premium': await q.message.reply_text(f"Nagad: {NAGAD_NUMBER}\nPayment-এর পর /pay AMOUNT TRXID")
+    elif key=='payments':
+        with db() as c: rows=c.execute("SELECT amount,trx,status,created FROM payments WHERE uid=? ORDER BY id DESC LIMIT 5",(q.from_user.id,)).fetchall()
+        await q.message.reply_text("\n".join([f"{r['amount']} | {r['trx']} | {r['status']}" for r in rows]) or "No payment records.")
+    elif key=='help': await q.message.reply_text("BIN Info: ৬ digit BIN দিন। Demo Creator: BIN + quantity দিন। বাস্তব কার্ড তৈরি/পরীক্ষা হয় না।")
+    elif key=='copyhint': await q.message.reply_text("Message-এর demo IDs long-press করে Copy করুন।")
+    elif key.startswith('payok:') or key.startswith('payno:'):
+        if not is_admin(q.from_user.id): return
+        approve=key.startswith('payok:'); trx=key.split(':',1)[1]
+        with db() as c:
+            r=c.execute("SELECT uid FROM payments WHERE trx=? AND status='PENDING'",(trx,)).fetchone()
+            if not r: await q.message.reply_text("Payment not pending / already handled."); return
+            uid=r['uid']; status='APPROVED' if approve else 'REJECTED'
+            c.execute("UPDATE payments SET status=? WHERE trx=?",(status,trx))
+            if approve:
+                row=c.execute("SELECT premium_until FROM users WHERE uid=?",(uid,)).fetchone(); now=datetime.utcnow()
+                try: base=datetime.fromisoformat(row[0]) if row[0] and datetime.fromisoformat(row[0])>now else now
+                except Exception: base=now
+                c.execute("UPDATE users SET premium_until=? WHERE uid=?",((base+timedelta(days=PREMIUM_DAYS_DEFAULT)).isoformat(),uid))
+        await q.message.reply_text(f"{status}: {trx}")
+        try: await context.bot.send_message(uid,"✅ Premium activated." if approve else "❌ Payment request rejected. Contact support if you think this is an error.")
+        except Exception: pass
+
+async def main():
+    if BOT_TOKEN=="PASTE_YOUR_BOT_TOKEN_HERE" or not BOT_TOKEN.strip():
+        raise SystemExit("Set BOT_TOKEN in bot.py before starting.")
+    if 123456789 in ADMIN_IDS: log.warning("Replace the sample ADMIN_IDS value with your own Telegram numeric ID.")
     init_db()
-    threading.Thread(target=run_web, daemon=True).start()
-    asyncio.run(run_bot())
+    app=Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler('start',start)); app.add_handler(CommandHandler('help',help_cmd))
+    app.add_handler(CommandHandler('bin',bininfo)); app.add_handler(CommandHandler('demo',demo))
+    app.add_handler(CommandHandler('buy',buy)); app.add_handler(CommandHandler('pay',pay)); app.add_handler(CommandHandler('redeem',redeem))
+    app.add_handler(CommandHandler('admin',admin_cmd)); app.add_handler(CommandHandler('addbin',addbin)); app.add_handler(CommandHandler('addredeem',addredeem))
+    app.add_handler(CommandHandler('stats',stats)); app.add_handler(CommandHandler('broadcast',broadcast)); app.add_handler(CommandHandler('setjoin',setjoin)); app.add_handler(CommandHandler('clearjoin',clearjoin))
+    app.add_handler(CallbackQueryHandler(callbacks)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,text_handler))
+    log.info('%s starting...',BOT_NAME)
+    await app.initialize(); await app.start(); await app.updater.start_polling(drop_pending_updates=True)
+    import asyncio
+    await asyncio.Event().wait()
 
-if __name__ == "__main__":
-    main()
+if __name__=='__main__':
+    import asyncio
+    asyncio.run(main())
