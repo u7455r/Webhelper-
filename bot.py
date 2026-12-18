@@ -53,7 +53,7 @@ PORT = int(os.getenv("PORT", "10000"))
 
 START_CREDITS = 10
 DOWNLOAD_COST = 2
-MAX_HTML_BYTES = 2 * 1024 * 1024
+MAX_HTML_BYTES = 40 * 1024 * 1024  # 40 MB; leave room under Telegram Bot API upload limits
 REQUEST_TIMEOUT = 12
 MAX_REDIRECTS = 4
 ALLOWED_PORTS = {80, 443}
@@ -194,53 +194,111 @@ def validate_public_url(url):
     return urlunparse(clean), host
 
 def safe_fetch_html(url):
-    """Fetch one public HTML page; revalidate every redirect target."""
+    """Fetch one public HTML page, respecting rate limits and validating redirects."""
+    from urllib.parse import urljoin
+    from email.utils import parsedate_to_datetime
+    from datetime import datetime, timezone
+
     current = url
     session = requests.Session()
     session.headers.update({
-        "User-Agent": "RafimSourceDownloader/1.0 (+public-page-source-fetcher)",
-        "Accept": "text/html,application/xhtml+xml;q=0.9"
+        "User-Agent": "RafimSourceDownloader/1.0 (+authorized-public-page-fetcher)",
+        "Accept": "text/html,application/xhtml+xml;q=0.9",
+        "Accept-Encoding": "identity"
     })
-    for _ in range(MAX_REDIRECTS + 1):
+
+    for redirect_count in range(MAX_REDIRECTS + 1):
         current, host = validate_public_url(current)
-        response = session.get(
-            current, timeout=REQUEST_TIMEOUT, allow_redirects=False,
-            stream=True, headers={"Accept-Encoding": "identity"}
-        )
+
+        response = None
+        for attempt in range(3):  # bounded retries; never evade a site's rate limit
+            response = session.get(
+                current, timeout=REQUEST_TIMEOUT, allow_redirects=False, stream=True
+            )
+
+            if response.status_code != 429:
+                break
+
+            retry_after = response.headers.get("Retry-After", "").strip()
+            response.close()
+
+            wait_seconds = None
+            if retry_after:
+                try:
+                    wait_seconds = max(0, int(retry_after))
+                except ValueError:
+                    try:
+                        retry_date = parsedate_to_datetime(retry_after)
+                        if retry_date.tzinfo is None:
+                            retry_date = retry_date.replace(tzinfo=timezone.utc)
+                        wait_seconds = max(
+                            0, int((retry_date - datetime.now(timezone.utc)).total_seconds())
+                        )
+                    except Exception:
+                        wait_seconds = None
+
+            if wait_seconds is None:
+                wait_seconds = 5 * (attempt + 1)
+
+            # Do not hold a worker for a long server cooldown. Tell the user to retry later.
+            if attempt == 2 or wait_seconds > 30:
+                raise ValueError(
+                    f"ওয়েবসাইট HTTP 429 দিয়ে Request সীমিত করেছে। "
+                    f"Retry-After অনুযায়ী প্রায় {wait_seconds} সেকেন্ড অপেক্ষা করে পরে চেষ্টা করুন।"
+                )
+            time.sleep(wait_seconds)
+
+        if response is None:
+            raise ValueError("ওয়েবসাইট থেকে response পাওয়া যায়নি।")
+
         if response.is_redirect or response.is_permanent_redirect:
             location = response.headers.get("Location")
             response.close()
             if not location:
                 raise ValueError("Redirect location পাওয়া যায়নি.")
-            from urllib.parse import urljoin
             current = urljoin(current, location)
             continue
+
+        if response.status_code == 429:
+            response.close()
+            raise ValueError("ওয়েবসাইট HTTP 429 দিয়ে Request সীমিত করেছে। পরে আবার চেষ্টা করুন।")
+
         response.raise_for_status()
         content_type = response.headers.get("Content-Type", "").lower()
         if "html" not in content_type and "xhtml" not in content_type:
             response.close()
             raise ValueError("এই URL-এ HTML page পাওয়া যায়নি.")
+
         length = response.headers.get("Content-Length")
-        if length and int(length) > MAX_HTML_BYTES:
-            response.close()
-            raise ValueError("HTML ফাইল 2 MB সীমার বেশি.")
+        if length:
+            try:
+                if int(length) > MAX_HTML_BYTES:
+                    response.close()
+                    raise ValueError("HTML ফাইল 40 MB সীমার বেশি.")
+            except ValueError as exc:
+                if "40 MB" in str(exc):
+                    raise
+
         chunks, total = [], 0
-        for chunk in response.iter_content(16384):
+        for chunk in response.iter_content(65536):
             if not chunk:
                 continue
             total += len(chunk)
             if total > MAX_HTML_BYTES:
                 response.close()
-                raise ValueError("HTML ফাইল 2 MB সীমার বেশি.")
+                raise ValueError("HTML ফাইল 40 MB সীমার বেশি.")
             chunks.append(chunk)
+
         encoding = response.encoding or "utf-8"
+        final_url = response.url
         response.close()
         raw = b"".join(chunks)
         try:
             text = raw.decode(encoding, errors="replace")
         except LookupError:
             text = raw.decode("utf-8", errors="replace")
-        return text, host, response.url
+        return text, host, final_url
+
     raise ValueError("অনেকগুলো redirect পাওয়া গেছে; URL গ্রহণ করা হয়নি.")
 
 # ----------------------------- Telegram helpers -----------------------------
