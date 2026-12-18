@@ -28,22 +28,21 @@ from telegram.ext import (
 # It does NOT validate cookies, sessions, tokens or accounts.
 # ==========================================================
 
-BOT_TOKEN = os.getenv("8963227766:AAG2P_175I75QUIb2ZngQ9RRz5ydYU557fQ", "").strip()
-ADMIN_IDS = {
-    int(v.strip()) for v in os.getenv("8298133943", "").split(",")
-    if v.strip().isdigit()
-}
-BOT_NAME = os.getenv("BOT_NAME", "RAFIM FILE MANAGER PRO")
-SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "rafimhossen").lstrip("@")
-NAGAD_NUMBER = os.getenv("NAGAD_NUMBER", "01726836941")
-DB_FILE = os.getenv("DB_FILE", "rafim_file_manager.db")
-PORT = int(os.getenv("PORT", "10000"))
+# ===================== EDIT THESE SETTINGS =====================
+BOT_TOKEN = "8963227766:AAG2P_175I75QUIb2ZngQ9RRz5ydYU557fQ"
+ADMIN_IDS = {8298133943}  # Replace with your numeric Telegram user ID
+BOT_NAME = "RAFIM FILE MANAGER PRO"
+SUPPORT_USERNAME = "@rafimhossen"
+NAGAD_NUMBER = "01726836941"
+DB_FILE = "rafim_file_manager.db"
+PORT = 10000
 
-MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "15"))
-MAX_ZIP_FILES = int(os.getenv("MAX_ZIP_FILES", "100"))
-MAX_OUTPUT_MB = int(os.getenv("MAX_OUTPUT_MB", "40"))
-SESSION_TIMEOUT = int(os.getenv("SESSION_TIMEOUT", "900"))
+MAX_UPLOAD_MB = 15
+MAX_ZIP_FILES = 100
+MAX_OUTPUT_MB = 40
+SESSION_TIMEOUT = 900
 DEFAULT_PACKAGES = [(1000, 30), (5000, 100), (10000, 180)]
+# ================================================================
 
 logging.basicConfig(
     level=logging.INFO,
@@ -886,10 +885,10 @@ async def run_bot():
         await BOT_APP.shutdown()
 
 def main():
-    if not BOT_TOKEN:
-        raise SystemExit("ERROR: Set BOT_TOKEN environment variable.")
-    if not ADMIN_IDS:
-        raise SystemExit("ERROR: Set ADMIN_IDS environment variable (numeric Telegram user ID).")
+    if not BOT_TOKEN or BOT_TOKEN == "PASTE_YOUR_TELEGRAM_BOT_TOKEN_HERE":
+        raise SystemExit("ERROR: Open bot.py and paste your BotFather token into BOT_TOKEN.")
+    if not ADMIN_IDS or 123456789 in ADMIN_IDS:
+        raise SystemExit("ERROR: Replace 123456789 in ADMIN_IDS with your own numeric Telegram user ID.")
     init_db()
     threading.Thread(target=run_web, daemon=True).start()
     asyncio.run(run_bot())
