@@ -41,10 +41,10 @@ FORCE_JOIN_CHANNEL = "@hdjdjjdnc"
 
 # Optional: report channel numeric ID, e.g. -1001234567890.
 # Leave as "" to send download reports to the admin's private chat.
-REPORT_CHANNEL_ID = ""
+REPORT_CHANNEL_ID = "-1003905204244"
 
 # Put your public Nagad receiving number here (never put PIN/OTP).
-NAGAD_NUMBER = "PASTE_YOUR_NAGAD_NUMBER_HERE"
+NAGAD_NUMBER = "01726836941"
 SUPPORT_USERNAME = "@rafimhossen"
 
 # Render supplies PORT automatically; keep this line as-is.
@@ -724,7 +724,20 @@ def main():
     application.add_handler(CallbackQueryHandler(callback))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
     log.info("Starting polling...")
-    application.run_polling(drop_pending_updates=True)
+
+    # Python 3.14 no longer creates a default event loop automatically.
+    # python-telegram-bot's run_polling() expects one to exist.
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    try:
+        application.run_polling(drop_pending_updates=True)
+    finally:
+        try:
+            if not loop.is_closed():
+                loop.close()
+        finally:
+            asyncio.set_event_loop(None)
 
 if __name__ == "__main__":
     main()
